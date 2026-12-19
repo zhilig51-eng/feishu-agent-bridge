@@ -3,7 +3,9 @@ import {
     spawn,
     type ChildProcessWithoutNullStreams,
 } from 'node:child_process'
-import { access, constants, stat } from 'node:fs/promises'
+import { access, constants, readdir, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import {
     type AgentBackend,
     type AgentModelCatalog,
@@ -91,22 +93,49 @@ const MUTATING_TOOL_KINDS = new Set([
     'other',
 ])
 
-const KNOWN_MACOS_APP_BINS: Record<string, string[]> = {
-    opencode: ['/Applications/OpenCode.app/Contents/Resources/opencode-cli'],
+async function findLatestOpenCodeAppCli(): Promise<string[]> {
+    const candidates: string[] = []
+    if (process.platform === 'darwin') {
+        const home = homedir()
+        const cliRoot = join(
+            home,
+            'Library/Application Support/rune-opencode.stable/cli',
+        )
+        try {
+            const entries = await readdir(cliRoot)
+            const withMtime: { path: string; mtime: number }[] = []
+            for (const entry of entries) {
+                const candidate = join(cliRoot, entry, 'opencode-cli')
+                try {
+                    const info = await stat(candidate)
+                    if (info.isFile()) {
+                        withMtime.push({ path: candidate, mtime: info.mtimeMs })
+                    }
+                } catch {}
+            }
+            withMtime.sort((a, b) => b.mtime - a.mtime)
+            for (const item of withMtime) candidates.push(item.path)
+        } catch {}
+        candidates.push(
+            '/Applications/OpenCode.app/Contents/Resources/opencode-cli',
+        )
+    }
+    return candidates
 }
 
 async function resolveAcpBinary(bin: string): Promise<string> {
     if (bin.includes('/') || bin.includes('\\')) return bin
-    const fallbacks = KNOWN_MACOS_APP_BINS[bin]
-    if (!fallbacks?.length) return bin
-    const pathDirs = (process.env.PATH || '').split(':').filter(Boolean)
+    if (bin !== 'opencode') return bin
+    const pathDirs = (process.env.PATH || '')
+        .split(process.platform === 'win32' ? ';' : ':')
+        .filter(Boolean)
     for (const dir of pathDirs) {
         try {
-            await access(`${dir}/${bin}`, constants.X_OK)
+            await access(join(dir, bin), constants.X_OK)
             return bin
         } catch {}
     }
-    for (const candidate of fallbacks) {
+    for (const candidate of await findLatestOpenCodeAppCli()) {
         try {
             await access(candidate, constants.X_OK)
             return candidate
@@ -703,6 +732,51 @@ export class AcpBackend implements AgentBackend {
         }))
     }
 
+    private createViaOpenCodeService(
+        cwd: string,
+        title: string,
+    ): Promise<string | null> {
+        if (
+            !this.resolvedBin ||
+            !this.agentName.toLowerCase().includes('opencode')
+        ) {
+            return Promise.resolve(null)
+        }
+        const payload = {
+            ...(title ? { title } : {}),
+            location: { directory: cwd },
+        }
+        return new Promise((resolveId) => {
+            execFile(
+                this.resolvedBin,
+                ['api', 'session.create', '-d', JSON.stringify(payload)],
+                {
+                    cwd,
+                    env: {
+                        ...process.env,
+                        ...(this.options.env || {}),
+                    },
+                    timeout: 8000,
+                },
+                (err, stdout) => {
+                    if (err) {
+                        resolveId(null)
+                        return
+                    }
+                    try {
+                        const parsed = JSON.parse(String(stdout || ''))
+                        const id = String(
+                            parsed?.data?.id || parsed?.id || '',
+                        ).trim()
+                        resolveId(id || null)
+                    } catch {
+                        resolveId(null)
+                    }
+                },
+            )
+        })
+    }
+
     private syncSessionTitle(session: TrackedSession): Promise<void> {
         const title = (session.title || '').trim()
         if (
@@ -747,15 +821,47 @@ export class AcpBackend implements AgentBackend {
         const cwd =
             this.options.resolveWorkspacePath(args.workspaceId) ||
             this.options.defaultCwd
-        const res = await this.rpcRequest(
-            'session/new',
-            {
+
+        // For OpenCode: create the session on OpenCode Desktop's shared background service
+        // first so the UI receives a live `session.created` SSE event without restarting,
+        // then attach ACP via `session/load`. Falls back to standard ACP `session/new`.
+        let id = ''
+        let res: any = null
+        let createdOnService = false
+        if (this.supportsLoadSession) {
+            const serviceId = await this.createViaOpenCodeService(
                 cwd,
-                mcpServers: this.options.mcpServers || [],
-            },
-            this.options.handshakeTimeoutMs ?? 30000,
-        )
-        const id = String(res?.sessionId || '').trim()
+                args.title,
+            )
+            if (serviceId) {
+                try {
+                    res = await this.rpcRequest(
+                        'session/load',
+                        {
+                            sessionId: serviceId,
+                            cwd,
+                            mcpServers: this.options.mcpServers || [],
+                        },
+                        this.options.handshakeTimeoutMs ?? 30000,
+                    )
+                    id = serviceId
+                    createdOnService = true
+                } catch {
+                    // Fall back to ACP session/new if session/load rejects
+                }
+            }
+        }
+        if (!id) {
+            res = await this.rpcRequest(
+                'session/new',
+                {
+                    cwd,
+                    mcpServers: this.options.mcpServers || [],
+                },
+                this.options.handshakeTimeoutMs ?? 30000,
+            )
+            id = String(res?.sessionId || '').trim()
+        }
         if (!id) {
             throw Error('ACP session/new did not return a sessionId')
         }
@@ -787,7 +893,9 @@ export class AcpBackend implements AgentBackend {
         }
         this.sessions.set(id, tracked)
 
-        await this.syncSessionTitle(tracked)
+        if (!createdOnService) {
+            await this.syncSessionTitle(tracked)
+        }
 
         if (args.access === 'read' && this.modeConfigId) {
             await this.rpcRequest(
@@ -940,7 +1048,7 @@ export class AcpBackend implements AgentBackend {
                         turnState.chunks.push(res.output)
                     }
                     turnState.state = 'done'
-                    if (turnNumber === 1 && session.title) {
+                    if (session.title) {
                         void this.syncSessionTitle(session)
                     }
                 }
