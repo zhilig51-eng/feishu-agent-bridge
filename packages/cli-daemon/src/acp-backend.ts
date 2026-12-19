@@ -68,6 +68,7 @@ interface TurnState {
 interface TrackedSession extends AgentSession {
     cwd: string
     onOpenCodeService?: boolean
+    detached?: boolean
     activeTurn?: TurnState
     turns: Map<number, TurnState>
     nextTurn: number
@@ -410,7 +411,11 @@ export class AcpBackend implements AgentBackend {
         if (!this.thinkingConfigId) return undefined
         return async (sessionId: string, level: string) => {
             await this.ensureConnected()
-            const session = this.sessions.get(sessionId)
+            let session = this.sessions.get(sessionId)
+            if (!session || session.detached) {
+                session =
+                    (await this.loadPersistedSession(sessionId)) || undefined
+            }
             if (!session) {
                 throw Error(`E_NOT_FOUND: unknown ACP session ${sessionId}`)
             }
@@ -539,12 +544,14 @@ export class AcpBackend implements AgentBackend {
             rpc.reject(err)
         }
         for (const sess of this.sessions.values()) {
+            sess.detached = true
             if (sess.activeTurn && sess.activeTurn.state === 'pending') {
                 sess.activeTurn.state = 'failed'
                 sess.activeTurn.error = err.message
                 sess.status = 'error'
             }
         }
+        this.agentName = ''
     }
 
     private async tryConnectDshDesktopBridge(rawBin: string): Promise<boolean> {
@@ -1315,7 +1322,8 @@ export class AcpBackend implements AgentBackend {
                 this.options.handshakeTimeoutMs ?? 30000,
             )
 
-        let resolvedCwd = this.options.defaultCwd
+        const prev = this.sessions.get(sessionId)
+        let resolvedCwd = prev?.cwd || this.options.defaultCwd
         let loadRes: any
         try {
             loadRes = await tryLoad(resolvedCwd)
@@ -1341,12 +1349,16 @@ export class AcpBackend implements AgentBackend {
         const now = Date.now()
         const session: TrackedSession = {
             id: sessionId,
-            title: '',
+            title: prev?.title || '',
+            workspaceId: prev?.workspaceId,
             cwd: resolvedCwd,
             onOpenCodeService: serviceRunning,
-            access: 'build',
-            model: advertised.defaultModel || this.defaultModelRef,
+            detached: false,
+            access: prev?.access || 'build',
+            model:
+                prev?.model || advertised.defaultModel || this.defaultModelRef,
             thinking:
+                prev?.thinking ||
                 advertised.defaultThinking ||
                 this.defaultThinkingLevel ||
                 undefined,
@@ -1354,10 +1366,10 @@ export class AcpBackend implements AgentBackend {
                 ? [...this.advertisedThinkingLevels]
                 : undefined,
             status: 'idle',
-            createdAt: now,
+            createdAt: prev?.createdAt || now,
             updatedAt: now,
-            turns: new Map(),
-            nextTurn: 1,
+            turns: prev?.turns || new Map(),
+            nextTurn: prev?.nextTurn || 1,
         }
         this.sessions.set(sessionId, session)
         return session
@@ -1553,7 +1565,7 @@ export class AcpBackend implements AgentBackend {
     ): Promise<number> {
         await this.ensureConnected()
         let session = this.sessions.get(sessionId)
-        if (!session) {
+        if (!session || session.detached) {
             session = (await this.loadPersistedSession(sessionId)) || undefined
         }
         if (!session) {
@@ -1681,7 +1693,10 @@ export class AcpBackend implements AgentBackend {
 
     async setModel(sessionId: string, modelRef: string): Promise<void> {
         await this.ensureConnected()
-        const session = this.sessions.get(sessionId)
+        let session = this.sessions.get(sessionId)
+        if (!session || session.detached) {
+            session = (await this.loadPersistedSession(sessionId)) || undefined
+        }
         if (!session) {
             throw Error(`E_NOT_FOUND: unknown ACP session ${sessionId}`)
         }

@@ -16,7 +16,7 @@ export const inject = {
 }
 
 export const DSH_BRIDGE_DISCOVERY_FILENAME = 'feishu-agent-bridge-acp.json'
-const PLUGIN_VERSION = '0.1.3'
+const PLUGIN_VERSION = '0.1.4'
 const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 export interface DshBridgeDiscovery {
@@ -709,8 +709,10 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
         sessionId: string,
         text: string,
     ): Promise<{ stopReason: string }> {
-        const agent = ctx.agents.get(sessionId)
-        if (!agent) {
+        let agent: DshAgent
+        try {
+            agent = await resolveOrResumeAgent(sessionId)
+        } catch {
             throw Error(`E_NOT_FOUND: unknown session ${sessionId}`)
         }
         const state = ensureManagedState(sessionId)
@@ -958,8 +960,10 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
         if (method === 'session/set_title') {
             const sessionId = String(params?.sessionId || '').trim()
             const title = String(params?.title || '').trim()
-            const agent = ctx.agents.get(sessionId)
-            if (!agent) {
+            let agent: DshAgent
+            try {
+                agent = await resolveOrResumeAgent(sessionId)
+            } catch {
                 conn.sendError(id, -32602, `Unknown session ${sessionId}`)
                 return
             }
@@ -978,8 +982,10 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
             const sessionId = String(params?.sessionId || '').trim()
             const configId = String(params?.configId || '').trim()
             const value = String(params?.value || '').trim()
-            const agent = ctx.agents.get(sessionId)
-            if (!agent) {
+            let agent: DshAgent
+            try {
+                agent = await resolveOrResumeAgent(sessionId)
+            } catch {
                 conn.sendError(id, -32602, `Unknown session ${sessionId}`)
                 return
             }
