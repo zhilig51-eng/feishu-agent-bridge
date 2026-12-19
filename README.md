@@ -1,8 +1,11 @@
 # feishu-agent-bridge
 
+**English** | [简体中文](./README.zh-CN.md)
+
 > A universal Feishu / Lark WebSocket channel, Card 2.0 control plane, and agent tool bridge for **ACP** and CLI AI coding agents.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/zhilig51-eng/feishu-agent-bridge)](https://github.com/zhilig51-eng/feishu-agent-bridge/releases)
 
 Control local or remote AI coding agents (Claude Code ACP, Codex ACP, OpenCode, Gemini CLI, or any [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent) directly from Feishu / Lark on mobile or desktop.
 
