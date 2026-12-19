@@ -1,6 +1,6 @@
 {
     "name": "@feishu-agent-bridge/desktop",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "private": true,
     "description": "Tauri 2 menu-bar / system-tray desktop app for feishu-agent-bridge.",
     "license": "MIT",
