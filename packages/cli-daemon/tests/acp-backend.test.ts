@@ -1,9 +1,22 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+    chmod,
+    mkdir,
+    mkdtemp,
+    readFile,
+    rm,
+    writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply as applyDshPlugin } from '../../dsh-plugin/src/index'
 import { AcpBackend, parseConfigOptions } from '../src/acp-backend'
+import {
+    buildChildEnvWithBinaryDir,
+    findDeepSeekHarnessCliCandidates,
+    findExecutable,
+    findLatestOpenCodeAppCli,
+} from '../src/agent-discovery'
 import {
     getDshDesktopPluginStatus,
     installDshDesktopPlugin,
@@ -414,6 +427,88 @@ describe('AcpBackend (JSON-RPC 2.0 over stdio)', () => {
             await teardown.fn?.()
             await rm(dshHome, { recursive: true, force: true })
             await rm(workspaceDir, { recursive: true, force: true })
+        }
+    })
+
+    test('agent-discovery finds Windows npm/DeepSeek/OpenCode binaries and macOS NVM binaries', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'fab-win-disc-'))
+        try {
+            const winHome = join(root, 'user')
+            const appData = join(winHome, 'AppData/Roaming')
+            const localAppData = join(winHome, 'AppData/Local')
+            const npmDir = join(appData, 'npm')
+            const dshBinDir = join(
+                localAppData,
+                'Programs/DeepSeek Harness/resources/runtime/cli/bin',
+            )
+            const ocDir = join(localAppData, 'Programs/OpenCode/resources')
+            const customPathDir = join(root, 'custom tools')
+
+            await mkdir(npmDir, { recursive: true })
+            await mkdir(dshBinDir, { recursive: true })
+            await mkdir(ocDir, { recursive: true })
+            await mkdir(customPathDir, { recursive: true })
+
+            await writeFile(join(npmDir, 'claude.cmd'), '@echo off\n')
+            await writeFile(join(npmDir, 'codex.cmd'), '@echo off\n')
+            await writeFile(join(customPathDir, 'gemini.cmd'), '@echo off\n')
+            await writeFile(join(dshBinDir, 'dsh.cmd'), '@echo off\n')
+            await writeFile(join(ocDir, 'opencode-cli.exe'), 'MZ')
+
+            const winOpts = {
+                platform: 'win32' as const,
+                home: winHome,
+                env: {
+                    Path: `"${customPathDir}";`,
+                    APPDATA: appData,
+                    LOCALAPPDATA: localAppData,
+                },
+            }
+
+            expect(await findExecutable('claude', [], winOpts)).toBe(
+                join(npmDir, 'claude.cmd'),
+            )
+            expect(await findExecutable('codex', [], winOpts)).toBe(
+                join(npmDir, 'codex.cmd'),
+            )
+            expect(await findExecutable('gemini', [], winOpts)).toBe(
+                join(customPathDir, 'gemini.cmd'),
+            )
+
+            const dshExtras = await findDeepSeekHarnessCliCandidates(winOpts)
+            expect(await findExecutable('dsh', dshExtras, winOpts)).toBe(
+                join(dshBinDir, 'dsh.cmd'),
+            )
+
+            const ocExtras = await findLatestOpenCodeAppCli(winOpts)
+            expect(await findExecutable('opencode', ocExtras, winOpts)).toBe(
+                join(ocDir, 'opencode-cli.exe'),
+            )
+
+            const childEnv = buildChildEnvWithBinaryDir(
+                join(npmDir, 'claude.cmd'),
+                { Path: 'C:\\Windows\\System32' },
+                {},
+                'win32',
+            )
+            expect(childEnv.Path).toContain(npmDir)
+
+            // macOS NVM bin discovery when GUI PATH is minimal
+            const macHome = join(root, 'macuser')
+            const nvmBin = join(macHome, '.nvm/versions/node/v22.5.0/bin')
+            await mkdir(nvmBin, { recursive: true })
+            const codexMac = join(nvmBin, 'codex')
+            await writeFile(codexMac, '#!/bin/sh\n')
+            await chmod(codexMac, 0o755)
+            expect(
+                await findExecutable('codex', [], {
+                    platform: 'darwin',
+                    home: macHome,
+                    env: { PATH: '/usr/bin:/bin' },
+                }),
+            ).toBe(codexMac)
+        } finally {
+            await rm(root, { recursive: true, force: true })
         }
     })
 })

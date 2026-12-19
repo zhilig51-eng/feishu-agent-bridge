@@ -3,16 +3,9 @@ import {
     spawn,
     type ChildProcessWithoutNullStreams,
 } from 'node:child_process'
-import {
-    access,
-    constants,
-    readdir,
-    rm,
-    stat,
-    writeFile,
-} from 'node:fs/promises'
+import { rm, stat, writeFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import {
     type AgentBackend,
@@ -25,7 +18,15 @@ import {
     type Logger,
     type SessionAccess,
 } from '@feishu-agent-bridge/core'
+import {
+    buildChildEnvWithBinaryDir,
+    findDeepSeekHarnessCliCandidates,
+    findExecutable,
+    findLatestOpenCodeAppCli,
+} from './agent-discovery'
 import { readLiveDshDesktopDiscovery } from './dsh-plugin-installer'
+
+export { findDeepSeekHarnessCliCandidates, findLatestOpenCodeAppCli }
 
 export type AcpPermissionPolicy = 'by-access' | 'auto-allow' | 'deny-all'
 
@@ -107,108 +108,16 @@ const MUTATING_TOOL_KINDS = new Set([
     'other',
 ])
 
-export async function findLatestOpenCodeAppCli(): Promise<string[]> {
-    const candidates: string[] = []
-    if (process.platform === 'darwin') {
-        const home = homedir()
-        const cliRoot = join(
-            home,
-            'Library/Application Support/rune-opencode.stable/cli',
-        )
-        try {
-            const entries = await readdir(cliRoot)
-            const withMtime: { path: string; mtime: number }[] = []
-            for (const entry of entries) {
-                const candidate = join(cliRoot, entry, 'opencode-cli')
-                try {
-                    const info = await stat(candidate)
-                    if (info.isFile()) {
-                        withMtime.push({ path: candidate, mtime: info.mtimeMs })
-                    }
-                } catch {}
-            }
-            withMtime.sort((a, b) => b.mtime - a.mtime)
-            for (const item of withMtime) candidates.push(item.path)
-        } catch {}
-        candidates.push(
-            '/Applications/OpenCode.app/Contents/Resources/opencode-cli',
-        )
-    }
-    return candidates
-}
-
-export function findDeepSeekHarnessCliCandidates(): string[] {
-    const candidates: string[] = []
-    const home = homedir()
-    if (process.platform === 'darwin') {
-        candidates.push(
-            '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
-            join(
-                home,
-                'Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
-            ),
-        )
-    } else if (process.platform === 'win32') {
-        const localAppData = process.env.LOCALAPPDATA || ''
-        const programFiles = process.env.ProgramFiles || ''
-        if (localAppData) {
-            candidates.push(
-                join(
-                    localAppData,
-                    'Programs',
-                    'DeepSeek Harness',
-                    'resources',
-                    'runtime',
-                    'cli',
-                    'bin',
-                    'dsh.cmd',
-                ),
-            )
-        }
-        if (programFiles) {
-            candidates.push(
-                join(
-                    programFiles,
-                    'DeepSeek Harness',
-                    'resources',
-                    'runtime',
-                    'cli',
-                    'bin',
-                    'dsh.cmd',
-                ),
-            )
-        }
-    }
-    return candidates
-}
-
 async function resolveAcpBinary(bin: string): Promise<string> {
     if (bin.includes('/') || bin.includes('\\')) return bin
-    if (bin !== 'opencode' && bin !== 'dsh') return bin
-    const pathDirs = (process.env.PATH || '')
-        .split(process.platform === 'win32' ? ';' : ':')
-        .filter(Boolean)
-    const names =
-        process.platform === 'win32' ? [`${bin}.cmd`, `${bin}.exe`, bin] : [bin]
-    for (const dir of pathDirs) {
-        for (const name of names) {
-            try {
-                await access(join(dir, name), constants.X_OK)
-                return join(dir, name)
-            } catch {}
-        }
-    }
     const extraCandidates =
         bin === 'opencode'
             ? await findLatestOpenCodeAppCli()
-            : findDeepSeekHarnessCliCandidates()
-    for (const candidate of extraCandidates) {
-        try {
-            await access(candidate, constants.X_OK)
-            return candidate
-        } catch {}
-    }
-    return bin
+            : bin === 'dsh'
+              ? await findDeepSeekHarnessCliCandidates()
+              : []
+    const found = await findExecutable(bin, extraCandidates)
+    return found || bin
 }
 
 function extractTextFromContent(content: any): string {
@@ -667,29 +576,46 @@ export class AcpBackend implements AgentBackend {
             const bin = await resolveAcpBinary(rawBin)
             this.resolvedBin = bin
 
+            const childEnv = buildChildEnvWithBinaryDir(
+                bin,
+                process.env,
+                this.options.env || {},
+            )
             const isWinCmd =
                 process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
+            const isWinPs1 = process.platform === 'win32' && /\.ps1$/i.test(bin)
             const child = isWinCmd
                 ? spawn(
                       process.env.ComSpec || 'cmd.exe',
                       ['/d', '/c', bin, ...args],
                       {
                           cwd: this.options.defaultCwd,
-                          env: {
-                              ...process.env,
-                              ...(this.options.env || {}),
-                          },
+                          env: childEnv,
                           stdio: ['pipe', 'pipe', 'pipe'],
                       },
                   )
-                : spawn(bin, args, {
-                      cwd: this.options.defaultCwd,
-                      env: {
-                          ...process.env,
-                          ...(this.options.env || {}),
-                      },
-                      stdio: ['pipe', 'pipe', 'pipe'],
-                  })
+                : isWinPs1
+                  ? spawn(
+                        'powershell.exe',
+                        [
+                            '-NoProfile',
+                            '-ExecutionPolicy',
+                            'Bypass',
+                            '-File',
+                            bin,
+                            ...args,
+                        ],
+                        {
+                            cwd: this.options.defaultCwd,
+                            env: childEnv,
+                            stdio: ['pipe', 'pipe', 'pipe'],
+                        },
+                    )
+                  : spawn(bin, args, {
+                        cwd: this.options.defaultCwd,
+                        env: childEnv,
+                        stdio: ['pipe', 'pipe', 'pipe'],
+                    })
             this.child = child
             this.stdoutBuffer = ''
             this.stderrTail = []

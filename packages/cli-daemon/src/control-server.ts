@@ -1,13 +1,6 @@
 #!/usr/bin/env bun
 import { randomBytes } from 'node:crypto'
-import {
-    access,
-    constants,
-    mkdir,
-    readFile,
-    stat,
-    writeFile,
-} from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as readline from 'node:readline'
@@ -42,12 +35,12 @@ import {
     type McpJsonRpcResponse,
     type WhitelistEntry,
 } from '@feishu-agent-bridge/core'
+import { AcpBackend, type AcpPermissionPolicy } from './acp-backend'
 import {
-    AcpBackend,
     findDeepSeekHarnessCliCandidates,
+    findExecutable,
     findLatestOpenCodeAppCli,
-    type AcpPermissionPolicy,
-} from './acp-backend'
+} from './agent-discovery'
 import { parseCommandLine } from './cli'
 import {
     getDshDesktopPluginStatus,
@@ -90,46 +83,12 @@ export interface ControlServerOptions {
     defaultWorkspace?: string
 }
 
-async function findExecutable(
-    bin: string,
-    extraPaths: string[] = [],
-): Promise<string | null> {
-    const pathDirs = (process.env.PATH || '')
-        .split(process.platform === 'win32' ? ';' : ':')
-        .filter(Boolean)
-    const home = homedir()
-    const commonDirs = [
-        ...pathDirs,
-        join(home, '.local/bin'),
-        '/opt/homebrew/bin',
-        '/usr/local/bin',
-    ]
-    const seen = new Set<string>()
-    const names =
-        process.platform === 'win32' ? [`${bin}.cmd`, `${bin}.exe`, bin] : [bin]
-    for (const dir of commonDirs) {
-        for (const name of names) {
-            const candidate = join(dir, name)
-            if (seen.has(candidate)) continue
-            seen.add(candidate)
-            try {
-                await access(candidate, constants.X_OK)
-                return candidate
-            } catch {}
-        }
-    }
-    for (const extra of extraPaths) {
-        try {
-            await access(extra, constants.X_OK)
-            return extra
-        } catch {}
-    }
-    return null
-}
-
 export async function detectLocalAgents(): Promise<DetectedAgent[]> {
-    const openCodeExtra = await findLatestOpenCodeAppCli()
-    const deepSeekExtra = findDeepSeekHarnessCliCandidates()
+    const [openCodeExtra, deepSeekExtra, dshPluginStatus] = await Promise.all([
+        findLatestOpenCodeAppCli(),
+        findDeepSeekHarnessCliCandidates(),
+        getDshDesktopPluginStatus(),
+    ])
     const [opencode, deepseekHarness, claude, codex, gemini] =
         await Promise.all([
             findExecutable('opencode', openCodeExtra),
@@ -138,6 +97,11 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
             findExecutable('codex'),
             findExecutable('gemini'),
         ])
+    const dshInstalled = Boolean(
+        deepseekHarness ||
+        dshPluginStatus.desktopBridgeReady ||
+        dshPluginStatus.desktopProfileExists,
+    )
     return [
         {
             id: 'opencode',
@@ -151,7 +115,7 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
             id: 'deepseek-harness',
             name: 'DeepSeek Harness',
             command: 'dsh --profile acp',
-            installed: Boolean(deepseekHarness),
+            installed: dshInstalled,
             ...(deepseekHarness ? { binaryPath: deepseekHarness } : {}),
             hint: '原生 ACP，支持 DeepSeek 多模型与思考强度切换',
         },

@@ -47,11 +47,44 @@ fn enriched_path() -> String {
     let sep = if cfg!(windows) { ";" } else { ":" };
     let mut parts: Vec<String> = existing
         .split(sep)
+        .map(|s| s.trim().trim_matches('"'))
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
 
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        let mut extras: Vec<String> = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                extras.push(format!("{}\\npm", appdata));
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                extras.push(format!("{}\\pnpm", local));
+                extras.push(format!("{}\\Volta\\bin", local));
+                extras.push(format!("{}\\Microsoft\\WinGet\\Links", local));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                extras.push(format!("{}\\.bun\\bin", profile));
+                extras.push(format!("{}\\.local\\bin", profile));
+                extras.push(format!("{}\\.opencode\\bin", profile));
+                extras.push(format!("{}\\scoop\\shims", profile));
+            }
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            if !pf.is_empty() {
+                extras.push(format!("{}\\nodejs", pf));
+            }
+        }
+        for dir in extras {
+            if !parts.iter().any(|p| p.eq_ignore_ascii_case(&dir)) {
+                parts.push(dir);
+            }
+        }
+    } else {
         let mut extras = vec![
             "/opt/homebrew/bin".to_string(),
             "/usr/local/bin".to_string(),
