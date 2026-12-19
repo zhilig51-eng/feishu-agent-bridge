@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-Hans">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Feishu Agent Bridge</title>
+        <link rel="stylesheet" href="./styles.css" />
+    </head>
+    <body>
+        <div id="app" class="shell">
+            <aside class="sidebar">
+                <div class="brand">
+                    <div class="brand-mark" aria-hidden="true">
+                        <svg viewBox="0 0 32 32" width="24" height="24">
+                            <rect width="32" height="32" rx="8" fill="#1D6FF2" />
+                            <path
+                                d="M8.5 19.5C9.8 13.2 13.8 10 21.8 9.4C19.2 12.2 17.5 14.6 16.4 17.5C19 16.1 21.5 15.8 23.8 16.3C20.2 20.4 15.6 23 10 22.6C8.8 22.5 8.1 21 8.5 19.5Z"
+                                fill="#fff"
+                            />
+                            <circle cx="21.8" cy="21.5" r="2.6" fill="#34D399" />
+                        </svg>
+                    </div>
+                    <div class="brand-meta">
+                        <div class="brand-title">Feishu Bridge</div>
+                        <div class="brand-sub" id="sidebar-status">
+                            <span class="dot dot-muted"></span>
+                            <span>连接中…</span>
+                        </div>
+                    </div>
+                </div>
+
+                <nav class="nav" role="tablist">
+                    <button class="nav-item active" data-tab="overview">
+                        <span class="nav-icon">◉</span>
+                        <span>运行总览</span>
+                    </button>
+                    <button class="nav-item" data-tab="account">
+                        <span class="nav-icon">◈</span>
+                        <span>飞书账号</span>
+                    </button>
+                    <button class="nav-item" data-tab="agent">
+                        <span class="nav-icon">⌘</span>
+                        <span>Agent 与 MCP</span>
+                    </button>
+                    <button class="nav-item" data-tab="logs">
+                        <span class="nav-icon">≡</span>
+                        <span>运行日志</span>
+                    </button>
+                </nav>
+
+                <div class="sidebar-foot">
+                    <div class="foot-hint">关闭窗口将自动最小化到菜单栏</div>
+                </div>
+            </aside>
+
+            <main class="main">
+                <div id="toast" class="toast hidden" role="status"></div>
+                <div id="view-root" class="view-root">
+                    <div class="loading-state">正在连接本地桥接服务…</div>
+                </div>
+            </main>
+        </div>
+
+        <script type="module" src="./app.js"></script>
+    </body>
+</html>

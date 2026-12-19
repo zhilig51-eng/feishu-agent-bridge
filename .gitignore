@@ -5,3 +5,6 @@ dist/
 .env
 .env.*
 coverage/
+packages/desktop/src-tauri/target/
+packages/desktop/src-tauri/binaries/
+packages/desktop/src-tauri/gen/

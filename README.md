@@ -24,12 +24,40 @@ feishu-agent-bridge/
 │   ├── feishu-core/     # Pure TS core (zero runtime/SDK dependencies)
 │   │                    # 5 Ports: RuntimeConfig, Transport, StateStore, WorkspaceFS, AgentBackend
 │   ├── mcp-server/      # Zero-dependency stdio MCP Server exposing 5 feishu_* tools
-│   └── cli-daemon/      # Node/Bun adapter + ACP stdio backend + CLI daemon
+│   ├── cli-daemon/      # Node/Bun adapter + ACP stdio backend + CLI daemon + local control API
+│   └── desktop/         # Tauri 2 menu-bar / system-tray desktop app (.app / .dmg / .exe)
 ├── LICENSE              # MIT
 └── README.md
 ```
 
-## Quick Start
+## Desktop App (Tauri 2 GUI)
+
+For non-terminal users, `packages/desktop` packages the entire bridge (including a standalone compiled sidecar binary with built-in MCP server) as a menu-bar / system-tray desktop app with:
+
+- Visual Feishu QR code binding (and manual App ID / Secret mode)
+- Per-member **Access Whitelist** with `Read` / `Build` permissions & group member picker
+- Auto-detection of locally installed ACP agents (OpenCode, Claude Code, Codex, Gemini CLI)
+- Native OS folder picker for project workspaces
+- Launch-at-login autostart & close-to-tray background operation
+- One-click copyable MCP client config JSON (using the bundled sidecar binary, no Bun/Node required) and live log stream
+
+Prebuilt installers (macOS Apple Silicon / Intel `.dmg` & Windows `.exe` / `.msi`) are published via GitHub Actions on [Releases](https://github.com/zhilig51-eng/feishu-agent-bridge/releases).
+
+> **macOS unsigned build note**: If macOS Gatekeeper blocks a community `.dmg` download, drag **Feishu Agent Bridge.app** into `/Applications` and run once:
+>
+> ```bash
+> xattr -cr "/Applications/Feishu Agent Bridge.app"
+> ```
+
+```bash
+# Development mode
+bun run desktop:dev
+
+# Build native installer (.app / .dmg on macOS, .exe / .msi on Windows)
+bun run desktop:build
+```
+
+## Quick Start (CLI)
 
 ### Requirements
 

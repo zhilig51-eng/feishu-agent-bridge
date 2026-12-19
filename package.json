@@ -3,6 +3,14 @@
     "private": true,
     "version": "0.1.0",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/zhilig51-eng/feishu-agent-bridge.git"
+    },
+    "homepage": "https://github.com/zhilig51-eng/feishu-agent-bridge#readme",
+    "bugs": {
+        "url": "https://github.com/zhilig51-eng/feishu-agent-bridge/issues"
+    },
     "type": "module",
     "workspaces": [
         "packages/*"
@@ -12,12 +20,14 @@
         "node": ">=20.0.0"
     },
     "scripts": {
-        "format": "bun fmt --no-script packages/*/src/*.ts packages/*/tests/*.ts package.json packages/*/package.json",
-        "format:check": "bun fmt --no-script --check packages/*/src/*.ts packages/*/tests/*.ts package.json packages/*/package.json",
+        "format": "bun fmt --no-script packages/*/src/*.ts packages/*/tests/*.ts packages/desktop/ui/*.ts packages/desktop/scripts/*.ts package.json packages/*/package.json",
+        "format:check": "bun fmt --no-script --check packages/*/src/*.ts packages/*/tests/*.ts packages/desktop/ui/*.ts packages/desktop/scripts/*.ts package.json packages/*/package.json",
         "check": "bun check --no-script",
         "test": "bun test packages/feishu-core/tests/*.test.ts packages/cli-daemon/tests/*.test.ts packages/mcp-server/tests/*.test.ts",
         "start": "bun run packages/cli-daemon/src/cli.ts",
-        "mcp": "bun run packages/mcp-server/src/cli.ts"
+        "mcp": "bun run packages/mcp-server/src/cli.ts",
+        "desktop:dev": "bun run --cwd packages/desktop dev",
+        "desktop:build": "bun run --cwd packages/desktop build"
     },
     "devDependencies": {
         "@types/bun": "^1.5.0"

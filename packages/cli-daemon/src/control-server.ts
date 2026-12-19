@@ -1,0 +1,1026 @@
+#!/usr/bin/env bun
+import { randomBytes } from 'node:crypto'
+import {
+    access,
+    constants,
+    mkdir,
+    readFile,
+    stat,
+    writeFile,
+} from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import * as readline from 'node:readline'
+import QRCode from 'qrcode'
+import {
+    access as loadAccessPolicy,
+    background,
+    begin,
+    changeAccess,
+    configureRuntime,
+    createMcpHandler,
+    emptyPolicy,
+    getAccount,
+    groupAccess,
+    key,
+    load,
+    loadDirectoryGroups,
+    loadDirectoryMembers,
+    openId,
+    poll,
+    provider,
+    sanitizeReplyError,
+    saveAccount,
+    setWhitelistEntries,
+    unbind,
+    whitelistEntries,
+    type AccessPolicy,
+    type Account,
+    type DiscoveredGroup,
+    type FeishuRegion,
+    type McpJsonRpcRequest,
+    type McpJsonRpcResponse,
+    type WhitelistEntry,
+} from '@feishu-agent-bridge/core'
+import { AcpBackend, type AcpPermissionPolicy } from './acp-backend'
+import { parseCommandLine } from './cli'
+import { createNodeRuntime, defaultDataDir } from './node-adapter'
+
+export interface DetectedAgent {
+    id: string
+    name: string
+    command: string
+    installed: boolean
+    binaryPath?: string
+    hint: string
+}
+
+export interface DesktopConfig {
+    acpCommand: string
+    workspaces: string[]
+    brandName: string
+    locale: 'zh-Hans' | 'en'
+    permissionPolicy: AcpPermissionPolicy
+    allowAll: boolean
+    isolatedWorkspaces: boolean
+    autoStartDaemon: boolean
+}
+
+export interface LogEntry {
+    id: number
+    ts: number
+    level: 'info' | 'warn' | 'error'
+    message: string
+}
+
+export interface ControlServerOptions {
+    dataDir?: string
+    port?: number
+    token?: string
+    /** Override for testing or custom default workspace */
+    defaultWorkspace?: string
+}
+
+async function findExecutable(
+    bin: string,
+    extraPaths: string[] = [],
+): Promise<string | null> {
+    const pathDirs = (process.env.PATH || '')
+        .split(process.platform === 'win32' ? ';' : ':')
+        .filter(Boolean)
+    const home = homedir()
+    const commonDirs = [
+        ...pathDirs,
+        join(home, '.local/bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+    ]
+    const seen = new Set<string>()
+    for (const dir of commonDirs) {
+        const candidate = join(dir, bin)
+        if (seen.has(candidate)) continue
+        seen.add(candidate)
+        try {
+            await access(candidate, constants.X_OK)
+            return candidate
+        } catch {}
+    }
+    for (const extra of extraPaths) {
+        try {
+            await access(extra, constants.X_OK)
+            return extra
+        } catch {}
+    }
+    return null
+}
+
+export async function detectLocalAgents(): Promise<DetectedAgent[]> {
+    const [opencode, claude, codex, gemini] = await Promise.all([
+        findExecutable('opencode', [
+            '/Applications/OpenCode.app/Contents/Resources/opencode-cli',
+        ]),
+        findExecutable('claude'),
+        findExecutable('codex'),
+        findExecutable('gemini'),
+    ])
+    return [
+        {
+            id: 'opencode',
+            name: 'OpenCode',
+            command: 'opencode acp',
+            installed: Boolean(opencode),
+            ...(opencode ? { binaryPath: opencode } : {}),
+            hint: '原生 ACP，支持多模型与思考强度切换',
+        },
+        {
+            id: 'claude-code',
+            name: 'Claude Code',
+            command: 'npx -y @zed-industries/claude-code-acp',
+            installed: Boolean(claude),
+            ...(claude ? { binaryPath: claude } : {}),
+            hint: '通过官方 ACP 适配器连接本机 Claude Code',
+        },
+        {
+            id: 'codex',
+            name: 'Codex',
+            command: 'npx -y @zed-industries/codex-acp',
+            installed: Boolean(codex),
+            ...(codex ? { binaryPath: codex } : {}),
+            hint: '通过官方 ACP 适配器连接本机 Codex',
+        },
+        {
+            id: 'gemini-cli',
+            name: 'Gemini CLI',
+            command: 'gemini --experimental-acp',
+            installed: Boolean(gemini),
+            ...(gemini ? { binaryPath: gemini } : {}),
+            hint: '使用 Gemini CLI 内置 ACP 模式',
+        },
+    ]
+}
+
+function defaultDesktopConfig(
+    agents: DetectedAgent[],
+    fallbackWorkspace?: string,
+): DesktopConfig {
+    const firstInstalled = agents.find((a) => a.installed)
+    return {
+        acpCommand: firstInstalled?.command || 'opencode acp',
+        workspaces: fallbackWorkspace ? [resolve(fallbackWorkspace)] : [],
+        brandName: 'Agent',
+        locale: 'zh-Hans',
+        permissionPolicy: 'by-access',
+        allowAll: false,
+        isolatedWorkspaces: false,
+        autoStartDaemon: false,
+    }
+}
+
+export async function startControlServer(options: ControlServerOptions = {}) {
+    const dataDir = resolve(options.dataDir || defaultDataDir())
+    const token = options.token || randomBytes(24).toString('hex')
+    const configPath = join(dataDir, 'desktop-config.json')
+
+    let detectedAgents = await detectLocalAgents()
+    let config: DesktopConfig = defaultDesktopConfig(
+        detectedAgents,
+        options.defaultWorkspace,
+    )
+
+    try {
+        const raw = await readFile(configPath, 'utf8')
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object') {
+            config = {
+                ...config,
+                ...(typeof parsed.acpCommand === 'string'
+                    ? { acpCommand: parsed.acpCommand }
+                    : {}),
+                ...(Array.isArray(parsed.workspaces)
+                    ? {
+                          workspaces: parsed.workspaces.filter(
+                              (w: unknown): w is string =>
+                                  typeof w === 'string' && w.trim().length > 0,
+                          ),
+                      }
+                    : {}),
+                ...(typeof parsed.brandName === 'string' &&
+                parsed.brandName.trim()
+                    ? { brandName: parsed.brandName.trim() }
+                    : {}),
+                ...(parsed.locale === 'en' || parsed.locale === 'zh-Hans'
+                    ? { locale: parsed.locale }
+                    : {}),
+                ...(parsed.permissionPolicy === 'by-access' ||
+                parsed.permissionPolicy === 'auto-allow' ||
+                parsed.permissionPolicy === 'deny-all'
+                    ? { permissionPolicy: parsed.permissionPolicy }
+                    : {}),
+                ...(typeof parsed.allowAll === 'boolean'
+                    ? { allowAll: parsed.allowAll }
+                    : {}),
+                ...(typeof parsed.isolatedWorkspaces === 'boolean'
+                    ? { isolatedWorkspaces: parsed.isolatedWorkspaces }
+                    : {}),
+                ...(typeof parsed.autoStartDaemon === 'boolean'
+                    ? { autoStartDaemon: parsed.autoStartDaemon }
+                    : {}),
+            }
+        }
+    } catch {}
+
+    async function saveConfig(): Promise<void> {
+        await mkdir(dirname(configPath), { recursive: true, mode: 0o700 })
+        await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', {
+            encoding: 'utf8',
+            mode: 0o600,
+        })
+    }
+
+    let logSeq = 0
+    const logs: LogEntry[] = []
+    const sseClients = new Set<(chunk: string) => void>()
+
+    function broadcast(event: string, data: unknown): void {
+        const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+        for (const push of [...sseClients]) {
+            try {
+                push(frame)
+            } catch {
+                sseClients.delete(push)
+            }
+        }
+    }
+
+    function pushLog(level: LogEntry['level'], raw: string): void {
+        const message = sanitizeReplyError(raw) || raw
+        const entry: LogEntry = {
+            id: ++logSeq,
+            ts: Date.now(),
+            level,
+            message,
+        }
+        logs.push(entry)
+        if (logs.length > 250) logs.shift()
+        broadcast('log', entry)
+    }
+
+    type DaemonStatus = 'stopped' | 'starting' | 'running' | 'error'
+    let daemonStatus: DaemonStatus = 'stopped'
+    let daemonStartedAt = 0
+    let daemonError = ''
+    let activeAcp: AcpBackend | null = null
+    let activeQrFlow: Awaited<ReturnType<typeof begin>> | null = null
+
+    function buildRuntime(agent?: AcpBackend) {
+        const linkedWorkspaces = config.workspaces.length
+            ? config.workspaces
+            : [homedir()]
+        const runtime = createNodeRuntime({
+            dataDir,
+            workspaces: linkedWorkspaces,
+            isolatedWorkspaces: config.isolatedWorkspaces,
+            config: {
+                brandName: config.brandName || 'Agent',
+                hostName: 'Feishu Agent Bridge',
+                defaultWhitelistEnabled: !config.allowAll,
+                getLocale: () => config.locale,
+            },
+            agent,
+            logger: {
+                info: (m, meta) =>
+                    pushLog('info', meta ? `${m} ${JSON.stringify(meta)}` : m),
+                warn: (m, meta) =>
+                    pushLog('warn', meta ? `${m} ${JSON.stringify(meta)}` : m),
+                error: (m, meta) =>
+                    pushLog('error', meta ? `${m} ${JSON.stringify(meta)}` : m),
+            },
+        })
+        configureRuntime(runtime.deps)
+        return runtime
+    }
+
+    buildRuntime()
+
+    async function getSnapshot() {
+        const account = await getAccount()
+        let connection = 'waiting'
+        let policy: AccessPolicy = { ...emptyPolicy }
+        let discoveredGroups: DiscoveredGroup[] = []
+        if (account) {
+            connection = await load(key(account, 'connection'), 'waiting')
+            policy = await loadAccessPolicy(account)
+            discoveredGroups = await load<DiscoveredGroup[]>(
+                key(account, 'discoveredGroups'),
+                [],
+            )
+        }
+        return {
+            account: account
+                ? {
+                      app: account.app,
+                      owner: account.owner,
+                      region:
+                          account.region || (account.lark ? 'lark' : 'feishu'),
+                      authMode: account.authMode || 'oauth-qr',
+                  }
+                : null,
+            daemon: {
+                status: daemonStatus,
+                connection: daemonStatus === 'running' ? connection : 'stopped',
+                startedAt: daemonStartedAt || null,
+                error: daemonError || null,
+            },
+            config,
+            detectedAgents,
+            policy: {
+                groups: policy.groups || [],
+                groupWide: policy.groupWide || [],
+                whitelistEnabled:
+                    typeof policy.whitelistEnabled === 'boolean'
+                        ? policy.whitelistEnabled
+                        : !config.allowAll,
+                whitelistEntries: whitelistEntries(policy),
+                bots: Boolean(policy.bots),
+                allowBotMentions: Boolean(policy.allowBotMentions),
+                discoveredGroups,
+            },
+            dataDir,
+            logs: logs.slice(-100),
+        }
+    }
+
+    async function notifyState() {
+        broadcast('state', await getSnapshot())
+    }
+
+    async function stopDaemon(): Promise<void> {
+        background.stop()
+        if (activeAcp) {
+            const acp = activeAcp
+            activeAcp = null
+            await acp.close().catch(() => {})
+        }
+        if (daemonStatus !== 'stopped') {
+            daemonStatus = 'stopped'
+            daemonStartedAt = 0
+            pushLog('info', '桥接守护进程已停止')
+            await notifyState()
+        }
+    }
+
+    async function startDaemon(): Promise<void> {
+        if (daemonStatus === 'running' || daemonStatus === 'starting') return
+        daemonError = ''
+        daemonStatus = 'starting'
+        await notifyState()
+
+        try {
+            const acpCmd = parseCommandLine(config.acpCommand)
+            if (!acpCmd.length) {
+                throw Error('请先选择或填写 ACP Agent 启动命令')
+            }
+            const workspaces = config.workspaces.length
+                ? config.workspaces
+                : [homedir()]
+            for (const dir of workspaces) {
+                const info = await stat(dir).catch(() => null)
+                if (!info || !info.isDirectory()) {
+                    throw Error(`工作区目录不存在：${dir}`)
+                }
+            }
+
+            const runtime = buildRuntime()
+            const account = await getAccount()
+            if (!account) {
+                throw Error('请先绑定飞书机器人账号')
+            }
+
+            const acp = new AcpBackend({
+                command: acpCmd,
+                resolveWorkspacePath: (id) =>
+                    runtime.workspace.resolveWorkspaceDir(id),
+                defaultCwd: workspaces[0],
+                permissionPolicy: config.permissionPolicy,
+                logger: runtime.deps.logger,
+            })
+            activeAcp = acp
+            runtime.deps.agent = acp
+            configureRuntime(runtime.deps)
+
+            pushLog('info', `正在启动 ACP Agent: ${acpCmd.join(' ')}`)
+            await acp.ensureConnected()
+            pushLog(
+                'info',
+                `ACP Agent 已就绪，正在连接飞书长连接 (${account.app})`,
+            )
+
+            daemonStatus = 'running'
+            daemonStartedAt = Date.now()
+            await notifyState()
+
+            void background.start().catch(async (err) => {
+                daemonStatus = 'error'
+                daemonError =
+                    sanitizeReplyError(
+                        err instanceof Error ? err.message : String(err),
+                    ) || '后台运行异常'
+                pushLog('error', `守护进程异常退出: ${daemonError}`)
+                await notifyState()
+            })
+        } catch (err) {
+            await stopDaemon()
+            daemonStatus = 'error'
+            daemonError =
+                sanitizeReplyError(
+                    err instanceof Error ? err.message : String(err),
+                ) || '启动失败'
+            pushLog('error', `启动失败: ${daemonError}`)
+            await notifyState()
+            throw err
+        }
+    }
+
+    function corsHeaders(req: Request): Record<string, string> {
+        const origin = req.headers.get('origin') || ''
+        const allowed =
+            !origin ||
+            origin === 'tauri://localhost' ||
+            origin === 'http://tauri.localhost' ||
+            origin === 'https://tauri.localhost' ||
+            /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(origin)
+        return {
+            'Access-Control-Allow-Origin': allowed ? origin || '*' : 'null',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        }
+    }
+
+    function json(req: Request, body: unknown, status = 200): Response {
+        return new Response(JSON.stringify(body), {
+            status,
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                ...corsHeaders(req),
+            },
+        })
+    }
+
+    function isAuthorized(req: Request, url: URL): boolean {
+        const auth = req.headers.get('authorization') || ''
+        if (auth === `Bearer ${token}`) return true
+        if (url.searchParams.get('token') === token) return true
+        return false
+    }
+
+    const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: options.port ?? 0,
+        idleTimeout: 120,
+        async fetch(req) {
+            const url = new URL(req.url)
+            if (req.method === 'OPTIONS') {
+                return new Response(null, {
+                    status: 204,
+                    headers: corsHeaders(req),
+                })
+            }
+            if (url.pathname === '/health') {
+                return json(req, { ok: true })
+            }
+            if (!isAuthorized(req, url)) {
+                return json(req, { error: 'Unauthorized' }, 401)
+            }
+
+            try {
+                if (req.method === 'GET' && url.pathname === '/api/state') {
+                    return json(req, await getSnapshot())
+                }
+
+                if (req.method === 'GET' && url.pathname === '/api/events') {
+                    const encoder = new TextEncoder()
+                    let pushFn: ((chunk: string) => void) | null = null
+                    const stream = new ReadableStream<Uint8Array>({
+                        start(controller) {
+                            pushFn = (chunk: string) => {
+                                controller.enqueue(encoder.encode(chunk))
+                            }
+                            sseClients.add(pushFn)
+                            void getSnapshot().then((snap) => {
+                                pushFn?.(
+                                    `event: state\ndata: ${JSON.stringify(snap)}\n\n`,
+                                )
+                            })
+                        },
+                        cancel() {
+                            if (pushFn) sseClients.delete(pushFn)
+                        },
+                    })
+                    return new Response(stream, {
+                        headers: {
+                            'Content-Type': 'text/event-stream; charset=utf-8',
+                            'Cache-Control': 'no-cache',
+                            Connection: 'keep-alive',
+                            ...corsHeaders(req),
+                        },
+                    })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/agents/rescan'
+                ) {
+                    detectedAgents = await detectLocalAgents()
+                    await notifyState()
+                    return json(req, { detectedAgents })
+                }
+
+                if (req.method === 'POST' && url.pathname === '/api/config') {
+                    const body = (await req.json()) as Partial<DesktopConfig>
+                    if (typeof body.acpCommand === 'string') {
+                        config.acpCommand = body.acpCommand.trim()
+                    }
+                    if (Array.isArray(body.workspaces)) {
+                        const normalized: string[] = []
+                        const seen = new Set<string>()
+                        for (const item of body.workspaces) {
+                            if (typeof item !== 'string' || !item.trim())
+                                continue
+                            const abs = resolve(item.trim())
+                            if (seen.has(abs)) continue
+                            seen.add(abs)
+                            normalized.push(abs)
+                        }
+                        config.workspaces = normalized
+                    }
+                    if (
+                        typeof body.brandName === 'string' &&
+                        body.brandName.trim()
+                    ) {
+                        config.brandName = body.brandName.trim().slice(0, 40)
+                    }
+                    if (body.locale === 'en' || body.locale === 'zh-Hans') {
+                        config.locale = body.locale
+                    }
+                    if (
+                        body.permissionPolicy === 'by-access' ||
+                        body.permissionPolicy === 'auto-allow' ||
+                        body.permissionPolicy === 'deny-all'
+                    ) {
+                        config.permissionPolicy = body.permissionPolicy
+                    }
+                    if (typeof body.allowAll === 'boolean') {
+                        config.allowAll = body.allowAll
+                    }
+                    if (typeof body.isolatedWorkspaces === 'boolean') {
+                        config.isolatedWorkspaces = body.isolatedWorkspaces
+                    }
+                    if (typeof body.autoStartDaemon === 'boolean') {
+                        config.autoStartDaemon = body.autoStartDaemon
+                    }
+                    await saveConfig()
+                    if (daemonStatus === 'stopped') {
+                        buildRuntime()
+                    }
+                    pushLog('info', '配置已保存')
+                    await notifyState()
+                    return json(req, { ok: true, config })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/login/qr/start'
+                ) {
+                    const body = (await req.json().catch(() => ({}))) as {
+                        existing?: string
+                    }
+                    const existing =
+                        typeof body?.existing === 'string' &&
+                        body.existing.trim()
+                            ? body.existing.trim()
+                            : undefined
+                    const flow = await begin(existing)
+                    activeQrFlow = flow
+                    const svg = await QRCode.toString(flow.url, {
+                        type: 'svg',
+                        errorCorrectionLevel: 'M',
+                        margin: 2,
+                    })
+                    pushLog('info', '已生成飞书扫码授权二维码')
+                    return json(req, {
+                        url: flow.url,
+                        svg,
+                        expires: flow.expires,
+                        interval: flow.interval,
+                    })
+                }
+
+                if (
+                    req.method === 'GET' &&
+                    url.pathname === '/api/login/qr/status'
+                ) {
+                    if (!activeQrFlow) {
+                        return json(req, { status: 'idle' })
+                    }
+                    try {
+                        const done = await poll(activeQrFlow)
+                        if (done) {
+                            activeQrFlow = null
+                            pushLog('info', '飞书机器人扫码绑定成功')
+                            await notifyState()
+                            return json(req, {
+                                status: 'done',
+                                state: await getSnapshot(),
+                            })
+                        }
+                        return json(req, {
+                            status: 'pending',
+                            interval: activeQrFlow.interval,
+                        })
+                    } catch (err) {
+                        const msg =
+                            err instanceof Error ? err.message : String(err)
+                        activeQrFlow = null
+                        return json(req, {
+                            status: msg === 'expired' ? 'expired' : 'error',
+                            error: sanitizeReplyError(msg),
+                        })
+                    }
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/login/manual'
+                ) {
+                    const body = (await req.json()) as {
+                        appId?: string
+                        appSecret?: string
+                        ownerOpenId?: string
+                        region?: FeishuRegion
+                    }
+                    const app = String(body?.appId || '').trim()
+                    const secret = String(body?.appSecret || '').trim()
+                    const owner = String(body?.ownerOpenId || '').trim()
+                    const region: FeishuRegion =
+                        body?.region === 'lark' ? 'lark' : 'feishu'
+                    if (!/^cli_[\w-]+$/.test(app)) {
+                        return json(
+                            req,
+                            { error: 'App ID 格式不正确（应以 cli_ 开头）' },
+                            400,
+                        )
+                    }
+                    if (!secret) {
+                        return json(req, { error: '请填写 App Secret' }, 400)
+                    }
+                    if (!openId.test(owner)) {
+                        return json(
+                            req,
+                            {
+                                error: 'Owner open_id 格式不正确（应以 ou_ 开头）',
+                            },
+                            400,
+                        )
+                    }
+                    const account: Account = {
+                        app,
+                        secret,
+                        owner,
+                        lark: region === 'lark',
+                        region,
+                        authMode: 'manual',
+                        binding:
+                            Date.now().toString(36) +
+                            Math.random().toString(36).slice(2),
+                    }
+                    await provider(account).self()
+                    await saveAccount(account)
+                    pushLog('info', `已手动绑定飞书应用 ${app} (${region})`)
+                    await notifyState()
+                    return json(req, { ok: true, state: await getSnapshot() })
+                }
+
+                if (req.method === 'POST' && url.pathname === '/api/logout') {
+                    await stopDaemon()
+                    const account = await getAccount()
+                    if (account) {
+                        await unbind(account)
+                        pushLog('info', `已解绑飞书应用 ${account.app}`)
+                    }
+                    await notifyState()
+                    return json(req, { ok: true })
+                }
+
+                if (req.method === 'GET' && url.pathname === '/api/directory') {
+                    const account = await getAccount()
+                    if (!account) {
+                        return json(req, { error: '尚未绑定飞书账号' }, 400)
+                    }
+                    const policy = await loadAccessPolicy(account)
+                    const discovered = await load<DiscoveredGroup[]>(
+                        key(account, 'discoveredGroups'),
+                        [],
+                    )
+                    const feishuApi = provider(account)
+                    const groupRes = await loadDirectoryGroups(
+                        discovered,
+                        policy.groups || [],
+                        feishuApi,
+                    )
+                    const memberRes = await loadDirectoryMembers(
+                        account,
+                        groupRes.groups,
+                        'all',
+                        feishuApi,
+                    )
+                    return json(req, {
+                        groups: groupRes.groups,
+                        members: memberRes.members,
+                        partialError:
+                            groupRes.partialError || memberRes.partialError,
+                        permissionError:
+                            groupRes.permissionError ||
+                            memberRes.permissionError,
+                    })
+                }
+
+                if (req.method === 'POST' && url.pathname === '/api/policy') {
+                    const account = await getAccount()
+                    if (!account) {
+                        return json(req, { error: '尚未绑定飞书账号' }, 400)
+                    }
+                    const body = (await req.json()) as {
+                        groupId?: string
+                        groupEnabled?: boolean
+                        whitelistEnabled?: boolean
+                        whitelistEntries?: WhitelistEntry[]
+                        bots?: boolean
+                        allowBotMentions?: boolean
+                    }
+                    await changeAccess(account, (p) => {
+                        let next = { ...p }
+                        if (
+                            typeof body.groupId === 'string' &&
+                            typeof body.groupEnabled === 'boolean'
+                        ) {
+                            next = groupAccess(
+                                next,
+                                body.groupId,
+                                body.groupEnabled,
+                            )
+                        }
+                        if (typeof body.whitelistEnabled === 'boolean') {
+                            next.whitelistEnabled = body.whitelistEnabled
+                        }
+                        if (Array.isArray(body.whitelistEntries)) {
+                            next = setWhitelistEntries(
+                                next,
+                                body.whitelistEntries,
+                            )
+                        }
+                        if (typeof body.bots === 'boolean') {
+                            next.bots = body.bots
+                        }
+                        if (typeof body.allowBotMentions === 'boolean') {
+                            next.allowBotMentions = body.allowBotMentions
+                        }
+                        return next
+                    })
+                    pushLog('info', '权限策略已更新')
+                    await notifyState()
+                    return json(req, { ok: true, state: await getSnapshot() })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/daemon/start'
+                ) {
+                    await startDaemon()
+                    return json(req, { ok: true, state: await getSnapshot() })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/daemon/stop'
+                ) {
+                    await stopDaemon()
+                    return json(req, { ok: true, state: await getSnapshot() })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/logs/clear'
+                ) {
+                    logs.length = 0
+                    await notifyState()
+                    return json(req, { ok: true })
+                }
+
+                if (
+                    req.method === 'GET' &&
+                    url.pathname === '/api/mcp-config'
+                ) {
+                    const ws = config.workspaces[0] || homedir()
+                    const isCompiledSidecar =
+                        import.meta.dir.startsWith('/$bunfs') ||
+                        import.meta.dir.includes('\\$bunfs') ||
+                        basename(process.execPath)
+                            .toLowerCase()
+                            .startsWith('feishu-bridge-sidecar')
+                    const snippet = isCompiledSidecar
+                        ? {
+                              mcpServers: {
+                                  feishu: {
+                                      command: process.execPath,
+                                      args: ['mcp', '--workspace', ws],
+                                  },
+                              },
+                          }
+                        : {
+                              mcpServers: {
+                                  feishu: {
+                                      command: 'bun',
+                                      args: [
+                                          'run',
+                                          resolve(
+                                              import.meta.dir,
+                                              '../../mcp-server/src/cli.ts',
+                                          ),
+                                          '--workspace',
+                                          ws,
+                                      ],
+                                  },
+                              },
+                          }
+                    return json(req, {
+                        snippet,
+                        text: JSON.stringify(snippet, null, 2),
+                    })
+                }
+
+                return json(req, { error: 'Not found' }, 404)
+            } catch (err) {
+                const msg =
+                    sanitizeReplyError(
+                        err instanceof Error ? err.message : String(err),
+                    ) || 'Internal error'
+                return json(req, { error: msg }, 500)
+            }
+        },
+    })
+
+    const port = server.port ?? 0
+    if (config.autoStartDaemon) {
+        const account = await getAccount()
+        if (account && config.workspaces.length) {
+            void startDaemon().catch(() => {})
+        }
+    }
+
+    return {
+        port,
+        token,
+        baseUrl: `http://127.0.0.1:${port}`,
+        startDaemon,
+        stopDaemon,
+        async close() {
+            await stopDaemon()
+            server.stop(true)
+        },
+    }
+}
+
+async function runEmbeddedMcpStdio(argv: string[]): Promise<void> {
+    let dataDir = defaultDataDir()
+    const workspaces: string[] = []
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i]
+        if (arg === '--data-dir' && argv[i + 1]) dataDir = resolve(argv[++i])
+        else if ((arg === '--workspace' || arg === '-w') && argv[i + 1]) {
+            workspaces.push(resolve(argv[++i]))
+        }
+    }
+    const { deps } = createNodeRuntime({
+        dataDir,
+        workspaces: workspaces.length ? workspaces : [process.cwd()],
+        config: {
+            brandName: 'Agent',
+            hostName: 'Feishu Agent MCP',
+        },
+        logger: {
+            info: (m, meta) =>
+                process.stderr.write(
+                    `[feishu-mcp] ${m}${meta ? ' ' + JSON.stringify(meta) : ''}\n`,
+                ),
+            warn: (m, meta) =>
+                process.stderr.write(
+                    `[feishu-mcp WARN] ${m}${meta ? ' ' + JSON.stringify(meta) : ''}\n`,
+                ),
+            error: (m, meta) =>
+                process.stderr.write(
+                    `[feishu-mcp ERROR] ${m}${meta ? ' ' + JSON.stringify(meta) : ''}\n`,
+                ),
+        },
+    })
+    configureRuntime(deps)
+
+    const handleMessage = createMcpHandler()
+    const rl = readline.createInterface({
+        input: process.stdin,
+        crlfDelay: Infinity,
+    })
+    let chain = Promise.resolve()
+    const writeResponse = (res: McpJsonRpcResponse) => {
+        process.stdout.write(JSON.stringify(res) + '\n')
+    }
+    rl.on('line', (line) => {
+        const trimmed = line.trim()
+        if (!trimmed) return
+        let parsed: McpJsonRpcRequest
+        try {
+            parsed = JSON.parse(trimmed)
+        } catch {
+            writeResponse({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32700, message: 'Parse error' },
+            })
+            return
+        }
+        chain = chain
+            .then(() => handleMessage(parsed))
+            .then((response) => {
+                if (response) writeResponse(response)
+            })
+            .catch((err) => {
+                if (parsed.id !== undefined) {
+                    writeResponse({
+                        jsonrpc: '2.0',
+                        id: parsed.id ?? null,
+                        error: {
+                            code: -32603,
+                            message:
+                                err instanceof Error
+                                    ? err.message
+                                    : 'Internal error',
+                        },
+                    })
+                }
+            })
+    })
+    await new Promise<void>((resolveDone) => {
+        rl.once('close', () => {
+            void chain.finally(() => resolveDone())
+        })
+        process.once('SIGINT', () => rl.close())
+        process.once('SIGTERM', () => rl.close())
+    })
+}
+
+if (import.meta.main) {
+    const argv = process.argv.slice(2)
+    if (argv[0] === 'mcp') {
+        runEmbeddedMcpStdio(argv.slice(1)).then(
+            () => process.exit(0),
+            (err) => {
+                process.stderr.write(
+                    (err instanceof Error ? err.message : String(err)) + '\n',
+                )
+                process.exit(1)
+            },
+        )
+    } else {
+        let dataDir: string | undefined
+        let port: number | undefined
+        for (let i = 0; i < argv.length; i++) {
+            if (argv[i] === '--data-dir' && argv[i + 1]) dataDir = argv[++i]
+            else if (argv[i] === '--port' && argv[i + 1])
+                port = Number(argv[++i]) || 0
+        }
+        startControlServer({ dataDir, port }).then(
+            (handle) => {
+                // Single-line JSON handshake read by Tauri shell on startup
+                process.stdout.write(
+                    JSON.stringify({
+                        ready: true,
+                        port: handle.port,
+                        token: handle.token,
+                        baseUrl: handle.baseUrl,
+                    }) + '\n',
+                )
+                const shutdown = () => {
+                    void handle.close().finally(() => process.exit(0))
+                }
+                process.once('SIGINT', shutdown)
+                process.once('SIGTERM', shutdown)
+            },
+            (err) => {
+                process.stderr.write(
+                    (err instanceof Error ? err.message : String(err)) + '\n',
+                )
+                process.exit(1)
+            },
+        )
+    }
+}

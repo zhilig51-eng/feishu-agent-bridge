@@ -117,10 +117,10 @@ describe('End-to-end Feishu Core + Node Adapter + ACP Backend', () => {
             await dispatch(account, queued, () => true, mockApi)
         }
 
-        // 1. Ordinary prompt -> routed to ACP subprocess -> echoed back to Feishu
+        // 1. Ordinary prompt -> routed to ACP subprocess in the real --workspace projectDir -> echoed back
         await sendInbound('om_1', 'fix the build')
         expect(replies).toHaveLength(1)
-        expect(replies[0].text).toContain('echo[acp-sonnet@')
+        expect(replies[0].text).toContain(`echo[acp-sonnet@${projectDir}]:`)
         expect(replies[0].text).toContain('fix the build')
 
         // 2. /panel -> renders Card 2.0 Assistant Center with ACP session + models + workspace

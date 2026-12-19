@@ -1,202 +1,34 @@
 import * as readline from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import {
-    feishuToolDefinitions,
-    feishuTools,
-    sanitizeReplyError,
-    type FeishuToolSchemaDefinition,
+    createMcpHandler,
+    SUPPORTED_MCP_VERSIONS,
+    type McpHandlerOptions,
+    type McpJsonRpcRequest,
+    type McpJsonRpcResponse,
+    type McpServerInfo,
 } from '@feishu-agent-bridge/core'
 
-export const SUPPORTED_MCP_VERSIONS = [
-    '2025-06-18',
-    '2025-03-26',
-    '2024-11-05',
-] as const
-
-export interface McpServerInfo {
-    name: string
-    version: string
+export {
+    SUPPORTED_MCP_VERSIONS,
+    type McpJsonRpcRequest,
+    type McpJsonRpcResponse,
+    type McpServerInfo,
 }
 
-export interface McpJsonRpcRequest {
-    jsonrpc: '2.0'
-    id?: number | string | null
-    method: string
-    params?: any
-}
-
-export interface McpJsonRpcResponse {
-    jsonrpc: '2.0'
-    id: number | string | null
-    result?: unknown
-    error?: {
-        code: number
-        message: string
-        data?: unknown
-    }
-}
-
-export interface McpServerOptions {
-    serverInfo?: McpServerInfo
-    tools?: Record<string, (args: any) => Promise<unknown>>
-    definitions?: readonly FeishuToolSchemaDefinition[]
-}
+export type McpServerOptions = McpHandlerOptions
 
 export class FeishuMcpServer {
-    private readonly serverInfo: McpServerInfo
-    private readonly tools: Record<string, (args: any) => Promise<unknown>>
-    private readonly definitions: readonly FeishuToolSchemaDefinition[]
+    private readonly handler: (
+        msg: McpJsonRpcRequest,
+    ) => Promise<McpJsonRpcResponse | null>
 
     constructor(options: McpServerOptions = {}) {
-        this.serverInfo = options.serverInfo || {
-            name: 'feishu-agent-mcp',
-            version: '0.1.0',
-        }
-        this.tools =
-            options.tools ||
-            (feishuTools as Record<string, (args: any) => Promise<unknown>>)
-        this.definitions = options.definitions || feishuToolDefinitions
+        this.handler = createMcpHandler(options)
     }
 
-    async handleMessage(
-        msg: McpJsonRpcRequest,
-    ): Promise<McpJsonRpcResponse | null> {
-        if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
-            return {
-                jsonrpc: '2.0',
-                id: null,
-                error: { code: -32600, message: 'Invalid Request' },
-            }
-        }
-
-        const isNotification = msg.id === undefined
-        const id = msg.id ?? null
-
-        if (
-            msg.method === 'notifications/initialized' ||
-            msg.method === 'notifications/cancelled'
-        ) {
-            return null
-        }
-
-        if (msg.method === 'initialize') {
-            const requested = String(msg.params?.protocolVersion || '').trim()
-            const protocolVersion = (
-                SUPPORTED_MCP_VERSIONS as readonly string[]
-            ).includes(requested)
-                ? requested
-                : SUPPORTED_MCP_VERSIONS[1]
-            return {
-                jsonrpc: '2.0',
-                id,
-                result: {
-                    protocolVersion,
-                    capabilities: {
-                        tools: { listChanged: false },
-                    },
-                    serverInfo: this.serverInfo,
-                },
-            }
-        }
-
-        if (msg.method === 'ping') {
-            return isNotification ? null : { jsonrpc: '2.0', id, result: {} }
-        }
-
-        if (msg.method === 'tools/list') {
-            const tools = this.definitions.map((def) => ({
-                name: def.name,
-                description: def.description,
-                inputSchema: def.inputSchema,
-                annotations: {
-                    readOnlyHint: def.readOnly,
-                    destructiveHint: false,
-                    idempotentHint: def.readOnly,
-                    openWorldHint: true,
-                },
-            }))
-            return {
-                jsonrpc: '2.0',
-                id,
-                result: { tools },
-            }
-        }
-
-        if (msg.method === 'tools/call') {
-            const name =
-                typeof msg.params?.name === 'string'
-                    ? msg.params.name.trim()
-                    : ''
-            const fn = name ? this.tools[name] : undefined
-            if (typeof fn !== 'function') {
-                return {
-                    jsonrpc: '2.0',
-                    id,
-                    error: {
-                        code: -32602,
-                        message: `Unknown tool: ${name || '(empty)'}`,
-                    },
-                }
-            }
-            const rawArgs =
-                msg.params?.arguments &&
-                typeof msg.params.arguments === 'object' &&
-                !Array.isArray(msg.params.arguments)
-                    ? msg.params.arguments
-                    : {}
-            try {
-                const output = await fn(rawArgs)
-                const text =
-                    typeof output === 'string'
-                        ? output
-                        : JSON.stringify(output, null, 2)
-                const structuredContent =
-                    output &&
-                    typeof output === 'object' &&
-                    !Array.isArray(output)
-                        ? output
-                        : undefined
-                return {
-                    jsonrpc: '2.0',
-                    id,
-                    result: {
-                        content: [{ type: 'text', text }],
-                        ...(structuredContent ? { structuredContent } : {}),
-                        isError: false,
-                    },
-                }
-            } catch (err) {
-                const rawMsg =
-                    err instanceof Error ? err.message : String(err || 'Error')
-                const safeMsg = sanitizeReplyError(rawMsg) || 'Tool call failed'
-                return {
-                    jsonrpc: '2.0',
-                    id,
-                    result: {
-                        content: [{ type: 'text', text: safeMsg }],
-                        isError: true,
-                    },
-                }
-            }
-        }
-
-        if (msg.method === 'resources/list') {
-            return { jsonrpc: '2.0', id, result: { resources: [] } }
-        }
-
-        if (msg.method === 'prompts/list') {
-            return { jsonrpc: '2.0', id, result: { prompts: [] } }
-        }
-
-        if (isNotification) return null
-        return {
-            jsonrpc: '2.0',
-            id,
-            error: {
-                code: -32601,
-                message: `Method not found: ${msg.method}`,
-            },
-        }
+    handleMessage(msg: McpJsonRpcRequest): Promise<McpJsonRpcResponse | null> {
+        return this.handler(msg)
     }
 
     serveStdio(

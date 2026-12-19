@@ -482,15 +482,24 @@ export async function ensureScopeFolder(
     const dfKey = defaultFolderKey(a, scope, access)
     let folder = await load(fKey, '')
     if (!folder) {
-        const prefix = access === 'read' ? 'Feishu (read) · ' : 'Feishu · '
-        const name = prefix + (topic ? key(a, 'topic', scope) : scope)
-        const { workspace } = getRuntime()
-        const known =
-            topic &&
-            ((await workspace.listWorkspaces()) || []).find(
-                (f) => (f.kind === 'managed' || f.managed) && f.name === name,
-            )
-        folder = known ? known.id : (await workspace.createWorkspace(name)).id
+        const runtime = getRuntime()
+        const configuredDefault = runtime.config.defaultWorkspaceId
+        if (configuredDefault) {
+            folder = configuredDefault
+        } else {
+            const prefix = access === 'read' ? 'Feishu (read) · ' : 'Feishu · '
+            const name = prefix + (topic ? key(a, 'topic', scope) : scope)
+            const { workspace } = runtime
+            const known =
+                topic &&
+                ((await workspace.listWorkspaces()) || []).find(
+                    (f) =>
+                        (f.kind === 'managed' || f.managed) && f.name === name,
+                )
+            folder = known
+                ? known.id
+                : (await workspace.createWorkspace(name)).id
+        }
         await save(fKey, folder)
         if (!(await load(dfKey, ''))) await save(dfKey, folder)
     }
@@ -592,7 +601,9 @@ async function bindSession(
         }
     }
     const folder = await ensureScopeFolder(a, scope, access)
-    if (topic) {
+    const sharedDefault =
+        hasRuntime() && getRuntime().config.defaultWorkspaceId === folder
+    if (topic && !sharedDefault) {
         const chats = (await requireAgent().listSessions(folder)) || []
         // Legacy /new could leave multiple chats. Restore the latest one.
         const existing = chats.sort(

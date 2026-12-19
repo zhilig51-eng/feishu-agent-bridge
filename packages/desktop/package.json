@@ -1,0 +1,24 @@
+{
+    "name": "@feishu-agent-bridge/desktop",
+    "version": "0.1.0",
+    "private": true,
+    "description": "Tauri 2 menu-bar / system-tray desktop app for feishu-agent-bridge.",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "build:ui": "bun run scripts/build-ui.ts",
+        "build:sidecar": "bun run scripts/build-sidecar.ts",
+        "tauri": "tauri",
+        "dev": "tauri dev",
+        "build": "tauri build"
+    },
+    "dependencies": {
+        "@tauri-apps/api": "^2.5.0",
+        "@tauri-apps/plugin-autostart": "^2.3.0",
+        "@tauri-apps/plugin-dialog": "^2.2.1",
+        "@tauri-apps/plugin-opener": "^2.2.6"
+    },
+    "devDependencies": {
+        "@tauri-apps/cli": "^2.5.0"
+    }
+}

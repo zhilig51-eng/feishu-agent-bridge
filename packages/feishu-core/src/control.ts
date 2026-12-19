@@ -370,21 +370,29 @@ export async function loadControlSnapshot(
     const expectedPrefix = access === 'read' ? 'Feishu (read) · ' : 'Feishu · '
     const expectedManagedName =
         expectedPrefix + (topic ? key(a, 'topic', scope) : scope)
+    const configuredDefaultId = runtime.config.defaultWorkspaceId || ''
     const matchedManaged = rawFolders.find(
         (f) =>
             (storedDefaultFolderId && f.id === storedDefaultFolderId) ||
+            (configuredDefaultId && f.id === configuredDefaultId) ||
             ((f.kind === 'managed' || f.managed) &&
                 f.name === expectedManagedName),
     )
-    const defaultFolderId = matchedManaged?.id || storedDefaultFolderId || ''
+    const defaultFolderId =
+        matchedManaged?.id || storedDefaultFolderId || configuredDefaultId || ''
     const activeFolderId = storedFolderId || defaultFolderId || '__default__'
 
     const folders: FolderOption[] = []
     const defaultId = defaultFolderId || '__default__'
+    const defaultIsLinked = matchedManaged?.kind === 'linked'
     folders.push({
         id: defaultId,
-        label: zh ? 'im（默认托管目录）' : 'im (Managed default)',
-        kind: 'managed',
+        label: defaultIsLinked
+            ? `${singleLine(matchedManaged?.name || shortId(defaultId), 28)} (${zh ? '默认' : 'Default'})`
+            : zh
+              ? 'im（默认托管目录）'
+              : 'im (Managed default)',
+        kind: defaultIsLinked ? 'linked' : 'managed',
         isDefault: true,
     })
     if (access === 'build') {
@@ -420,7 +428,12 @@ export async function loadControlSnapshot(
         if (ch.id === activeSessionId) return true
         if (ch.access && ch.access !== access) return false
         if (trackedSet.has(ch.id)) return true
-        if (defaultFolderId && ch.workspaceId === defaultFolderId) return true
+        if (
+            defaultFolderId &&
+            !configuredDefaultId &&
+            ch.workspaceId === defaultFolderId
+        )
+            return true
         return false
     })
 

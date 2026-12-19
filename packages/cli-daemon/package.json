@@ -11,9 +11,13 @@
         ".": "./src/index.ts"
     },
     "dependencies": {
-        "@feishu-agent-bridge/core": "workspace:*"
+        "@feishu-agent-bridge/core": "workspace:*",
+        "qrcode": "^1.5.4"
     },
     "files": [
         "src"
-    ]
+    ],
+    "devDependencies": {
+        "@types/qrcode": "^1.5.6"
+    }
 }

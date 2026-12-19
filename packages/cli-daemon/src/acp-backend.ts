@@ -1,4 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import {
+    execFile,
+    spawn,
+    type ChildProcessWithoutNullStreams,
+} from 'node:child_process'
+import { access, constants, stat } from 'node:fs/promises'
 import {
     type AgentBackend,
     type AgentModelCatalog,
@@ -53,6 +58,30 @@ interface TrackedSession extends AgentSession {
     nextTurn: number
 }
 
+interface ParsedConfigOptions {
+    modelConfigId: string
+    thinkingConfigId: string
+    modeConfigId: string
+    models: AgentModelInfo[]
+    defaultModel: string
+    thinkingLevels: string[]
+    defaultThinking: string
+}
+
+interface RpcErrorWithData extends Error {
+    code?: number
+    data?: any
+}
+
+function makeRpcError(err: any): RpcErrorWithData {
+    const msg =
+        typeof err?.message === 'string' ? err.message : JSON.stringify(err)
+    const e: RpcErrorWithData = Error(msg)
+    if (typeof err?.code === 'number') e.code = err.code
+    if (err?.data !== undefined) e.data = err.data
+    return e
+}
+
 const MUTATING_TOOL_KINDS = new Set([
     'edit',
     'delete',
@@ -61,6 +90,30 @@ const MUTATING_TOOL_KINDS = new Set([
     'write',
     'other',
 ])
+
+const KNOWN_MACOS_APP_BINS: Record<string, string[]> = {
+    opencode: ['/Applications/OpenCode.app/Contents/Resources/opencode-cli'],
+}
+
+async function resolveAcpBinary(bin: string): Promise<string> {
+    if (bin.includes('/') || bin.includes('\\')) return bin
+    const fallbacks = KNOWN_MACOS_APP_BINS[bin]
+    if (!fallbacks?.length) return bin
+    const pathDirs = (process.env.PATH || '').split(':').filter(Boolean)
+    for (const dir of pathDirs) {
+        try {
+            await access(`${dir}/${bin}`, constants.X_OK)
+            return bin
+        } catch {}
+    }
+    for (const candidate of fallbacks) {
+        try {
+            await access(candidate, constants.X_OK)
+            return candidate
+        } catch {}
+    }
+    return bin
+}
 
 function extractTextFromContent(content: any): string {
     if (!content) return ''
@@ -75,42 +128,112 @@ function extractTextFromContent(content: any): string {
     return ''
 }
 
-function parseAdvertisedModels(payload: any): {
-    models: AgentModelInfo[]
-    defaultModel: string
-} {
-    const rawList =
-        payload?.models?.availableModels ||
-        payload?.availableModels ||
-        payload?.models ||
-        []
-    const models: AgentModelInfo[] = []
-    if (Array.isArray(rawList)) {
-        for (const item of rawList) {
-            if (!item) continue
-            if (typeof item === 'string') {
-                models.push({ ref: item, name: item, label: item })
-                continue
+function parseConfigOptions(payload: any): ParsedConfigOptions {
+    let modelConfigId = ''
+    let thinkingConfigId = ''
+    let modeConfigId = ''
+    let models: AgentModelInfo[] = []
+    let defaultModel = ''
+    let thinkingLevels: string[] = []
+    let defaultThinking = ''
+
+    const configOptions = Array.isArray(payload?.configOptions)
+        ? payload.configOptions
+        : []
+    for (const opt of configOptions) {
+        if (!opt || typeof opt !== 'object') continue
+        const id = String(opt.id || '').trim()
+        const category = String(opt.category || '')
+            .trim()
+            .toLowerCase()
+        const options = Array.isArray(opt.options) ? opt.options : []
+        const currentVal = String(opt.currentValue || '').trim()
+
+        if (category === 'model' || id === 'model') {
+            modelConfigId = id || 'model'
+            if (currentVal) defaultModel = currentVal
+            for (const item of options) {
+                const ref = String(item?.value || item?.id || '').trim()
+                if (!ref) continue
+                const name = String(item?.name || item?.label || ref).trim()
+                models.push({ ref, id: ref, name, label: name })
             }
-            const ref = String(item.modelId || item.id || item.ref || '').trim()
-            if (!ref) continue
-            const name = String(item.name || item.label || ref).trim()
-            models.push({
-                ref,
-                id: ref,
-                name,
-                label: name,
-                provider: item.provider ? String(item.provider) : undefined,
-            })
+        } else if (
+            category === 'thought_level' ||
+            category === 'thinking' ||
+            id === 'effort' ||
+            id === 'thinking'
+        ) {
+            thinkingConfigId = id
+            if (currentVal && currentVal !== 'default') {
+                defaultThinking = currentVal.toLowerCase()
+            }
+            for (const item of options) {
+                const val = String(item?.value || '')
+                    .trim()
+                    .toLowerCase()
+                if (val && val !== 'default') thinkingLevels.push(val)
+            }
+        } else if (category === 'mode' || id === 'mode') {
+            modeConfigId = id
         }
     }
-    const defaultModel = String(
-        payload?.models?.currentModelId ||
-            payload?.currentModelId ||
-            models[0]?.ref ||
-            '',
-    ).trim()
-    return { models, defaultModel }
+
+    // Legacy ACP models shape fallback
+    if (!models.length) {
+        const rawList =
+            payload?.models?.availableModels ||
+            payload?.availableModels ||
+            payload?.models ||
+            []
+        if (Array.isArray(rawList)) {
+            for (const item of rawList) {
+                if (!item) continue
+                if (typeof item === 'string') {
+                    models.push({ ref: item, name: item, label: item })
+                    continue
+                }
+                const ref = String(
+                    item.modelId || item.id || item.ref || '',
+                ).trim()
+                if (!ref) continue
+                const name = String(item.name || item.label || ref).trim()
+                models.push({
+                    ref,
+                    id: ref,
+                    name,
+                    label: name,
+                    provider: item.provider ? String(item.provider) : undefined,
+                })
+            }
+        }
+        if (!defaultModel) {
+            defaultModel = String(
+                payload?.models?.currentModelId ||
+                    payload?.currentModelId ||
+                    models[0]?.ref ||
+                    '',
+            ).trim()
+        }
+    }
+
+    if (thinkingLevels.length) {
+        models = models.map((m) => ({
+            ...m,
+            thinkingLevels,
+            ...(defaultThinking ? { defaultThinking } : {}),
+        }))
+    }
+
+    return {
+        modelConfigId,
+        thinkingConfigId,
+        modeConfigId,
+        models,
+        defaultModel,
+        thinkingLevels,
+        defaultThinking,
+    }
 }
 
 export class AcpBackend implements AgentBackend {
@@ -123,8 +246,16 @@ export class AcpBackend implements AgentBackend {
     private stderrTail: string[] = []
     private closed = false
     private supportsImages = false
+    private supportsLoadSession = false
+    private resolvedBin = ''
+    private agentName = ''
     private advertisedModels: AgentModelInfo[] = []
     private defaultModelRef = ''
+    private advertisedThinkingLevels: string[] = []
+    private defaultThinkingLevel = ''
+    private modelConfigId = ''
+    private thinkingConfigId = ''
+    private modeConfigId = ''
 
     readonly models: AgentModelCatalog
 
@@ -135,6 +266,32 @@ export class AcpBackend implements AgentBackend {
         this.models = {
             list: async () => [...this.advertisedModels],
             getDefault: async () => this.defaultModelRef,
+            getThinkingLevels: async () => [...this.advertisedThinkingLevels],
+            getDefaultThinking: async () => this.defaultThinkingLevel,
+        }
+    }
+
+    get setThinking():
+        | ((sessionId: string, level: string) => Promise<void>)
+        | undefined {
+        if (!this.thinkingConfigId) return undefined
+        return async (sessionId: string, level: string) => {
+            await this.ensureConnected()
+            const session = this.sessions.get(sessionId)
+            if (!session) {
+                throw Error(`E_NOT_FOUND: unknown ACP session ${sessionId}`)
+            }
+            await this.rpcRequest(
+                'session/set_config_option',
+                {
+                    sessionId,
+                    configId: this.thinkingConfigId,
+                    value: level,
+                },
+                this.options.handshakeTimeoutMs ?? 15000,
+            )
+            session.thinking = level
+            session.updatedAt = Date.now()
         }
     }
 
@@ -167,7 +324,28 @@ export class AcpBackend implements AgentBackend {
     }
 
     private async spawnAndInitialize(): Promise<void> {
-        const [bin, ...args] = this.options.command
+        const [rawBin, ...args] = this.options.command
+        const bin = await resolveAcpBinary(rawBin)
+        this.resolvedBin = bin
+        try {
+            const info = await stat(this.options.defaultCwd)
+            if (!info.isDirectory()) {
+                throw Error(
+                    `ACP working directory is not a directory: ${this.options.defaultCwd}`,
+                )
+            }
+        } catch (err) {
+            if (
+                err instanceof Error &&
+                err.message.startsWith('ACP working directory')
+            ) {
+                throw err
+            }
+            throw Error(
+                `ACP working directory does not exist: ${this.options.defaultCwd}`,
+            )
+        }
+
         const child = spawn(bin, args, {
             cwd: this.options.defaultCwd,
             env: {
@@ -179,6 +357,48 @@ export class AcpBackend implements AgentBackend {
         this.child = child
         this.stdoutBuffer = ''
         this.stderrTail = []
+
+        // Wait until the OS actually spawns the process (or reports ENOENT/EACCES)
+        // before attempting to write JSON-RPC frames to stdin.
+        await new Promise<void>((resolveSpawn, rejectSpawn) => {
+            let settled = false
+            const onSpawn = () => {
+                if (settled) return
+                settled = true
+                child.off('error', onError)
+                resolveSpawn()
+            }
+            const onError = (err: NodeJS.ErrnoException) => {
+                if (settled) return
+                settled = true
+                child.off('spawn', onSpawn)
+                if (this.child === child) {
+                    this.child = null
+                    this.initPromise = null
+                }
+                if (err.code === 'ENOENT') {
+                    rejectSpawn(
+                        Error(
+                            `ACP command not found: "${bin}". Ensure "${bin}" is installed and on PATH.`,
+                        ),
+                    )
+                    return
+                }
+                rejectSpawn(
+                    Error(
+                        `Failed to spawn ACP command "${bin}": ${err.message}`,
+                    ),
+                )
+            }
+            child.once('spawn', onSpawn)
+            child.once('error', onError)
+        })
+
+        child.stdin.on('error', (err) => {
+            this.options.logger?.debug?.('[acp stdin error]', {
+                message: err.message,
+            })
+        })
 
         child.stdout.setEncoding('utf8')
         child.stdout.on('data', (chunk: string) => {
@@ -255,12 +475,27 @@ export class AcpBackend implements AgentBackend {
         this.supportsImages = Boolean(
             initRes?.agentCapabilities?.promptCapabilities?.image,
         )
-        const parsed = parseAdvertisedModels(initRes)
-        if (parsed.models.length) {
-            this.advertisedModels = parsed.models
-        }
-        if (parsed.defaultModel) {
+        this.supportsLoadSession = Boolean(
+            initRes?.agentCapabilities?.loadSession,
+        )
+        this.agentName = String(initRes?.agentInfo?.name || '').trim()
+        this.applyParsedConfig(parseConfigOptions(initRes))
+    }
+
+    private applyParsedConfig(parsed: ParsedConfigOptions): void {
+        if (parsed.modelConfigId) this.modelConfigId = parsed.modelConfigId
+        if (parsed.thinkingConfigId)
+            this.thinkingConfigId = parsed.thinkingConfigId
+        if (parsed.modeConfigId) this.modeConfigId = parsed.modeConfigId
+        if (parsed.models.length) this.advertisedModels = parsed.models
+        if (parsed.defaultModel && !this.defaultModelRef) {
             this.defaultModelRef = parsed.defaultModel
+        }
+        if (parsed.thinkingLevels.length) {
+            this.advertisedThinkingLevels = parsed.thinkingLevels
+        }
+        if (parsed.defaultThinking && !this.defaultThinkingLevel) {
+            this.defaultThinkingLevel = parsed.defaultThinking
         }
     }
 
@@ -333,11 +568,7 @@ export class AcpBackend implements AgentBackend {
             this.pending.delete(msg.id)
             if (rpc.timer) clearTimeout(rpc.timer)
             if (msg.error) {
-                const errMsg =
-                    typeof msg.error?.message === 'string'
-                        ? msg.error.message
-                        : JSON.stringify(msg.error)
-                rpc.reject(Error(errMsg))
+                rpc.reject(makeRpcError(msg.error))
             } else {
                 rpc.resolve(msg.result)
             }
@@ -427,6 +658,16 @@ export class AcpBackend implements AgentBackend {
 
         const kind = String(update.sessionUpdate || update.type || '')
         if (
+            kind === 'session_info_update' &&
+            session.title &&
+            typeof update.title === 'string' &&
+            update.title !== session.title
+        ) {
+            // Re-assert Feishu topic title if agent's async auto-titler overwrote it.
+            void this.syncSessionTitle(session)
+            return
+        }
+        if (
             kind === 'agent_message_chunk' ||
             kind === 'agent_message' ||
             kind === 'message_chunk'
@@ -455,9 +696,44 @@ export class AcpBackend implements AgentBackend {
             model: s.model,
             access: s.access,
             status: s.status,
+            thinking: s.thinking,
+            thinkingLevels: s.thinkingLevels,
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
         }))
+    }
+
+    private syncSessionTitle(session: TrackedSession): Promise<void> {
+        const title = (session.title || '').trim()
+        if (
+            !title ||
+            !this.resolvedBin ||
+            !this.agentName.toLowerCase().includes('opencode')
+        ) {
+            return Promise.resolve()
+        }
+        return new Promise((resolveDone) => {
+            execFile(
+                this.resolvedBin,
+                [
+                    'api',
+                    'session.update',
+                    '--param',
+                    `sessionID=${session.id}`,
+                    '-d',
+                    JSON.stringify({ title }),
+                ],
+                {
+                    cwd: session.cwd,
+                    env: {
+                        ...process.env,
+                        ...(this.options.env || {}),
+                    },
+                    timeout: 10000,
+                },
+                () => resolveDone(),
+            )
+        })
     }
 
     async createSession(args: {
@@ -483,13 +759,8 @@ export class AcpBackend implements AgentBackend {
         if (!id) {
             throw Error('ACP session/new did not return a sessionId')
         }
-        const advertised = parseAdvertisedModels(res)
-        if (advertised.models.length) {
-            this.advertisedModels = advertised.models
-        }
-        if (advertised.defaultModel && !this.defaultModelRef) {
-            this.defaultModelRef = advertised.defaultModel
-        }
+        const advertised = parseConfigOptions(res)
+        this.applyParsedConfig(advertised)
 
         const now = Date.now()
         const tracked: TrackedSession = {
@@ -500,6 +771,14 @@ export class AcpBackend implements AgentBackend {
             access: args.access,
             model:
                 args.model || advertised.defaultModel || this.defaultModelRef,
+            thinking:
+                args.thinkingLevel ||
+                advertised.defaultThinking ||
+                this.defaultThinkingLevel ||
+                undefined,
+            thinkingLevels: this.advertisedThinkingLevels.length
+                ? [...this.advertisedThinkingLevels]
+                : undefined,
             status: 'idle',
             createdAt: now,
             updatedAt: now,
@@ -508,8 +787,28 @@ export class AcpBackend implements AgentBackend {
         }
         this.sessions.set(id, tracked)
 
+        await this.syncSessionTitle(tracked)
+
+        if (args.access === 'read' && this.modeConfigId) {
+            await this.rpcRequest(
+                'session/set_config_option',
+                {
+                    sessionId: id,
+                    configId: this.modeConfigId,
+                    value: 'plan',
+                },
+                this.options.handshakeTimeoutMs ?? 15000,
+            ).catch(() => {})
+        }
         if (args.model && args.model !== advertised.defaultModel) {
             await this.setModel(id, args.model).catch(() => {})
+        }
+        if (
+            args.thinkingLevel &&
+            this.setThinking &&
+            args.thinkingLevel !== advertised.defaultThinking
+        ) {
+            await this.setThinking(id, args.thinkingLevel).catch(() => {})
         }
 
         return {
@@ -519,9 +818,72 @@ export class AcpBackend implements AgentBackend {
             model: tracked.model,
             access: tracked.access,
             status: tracked.status,
+            thinking: tracked.thinking,
+            thinkingLevels: tracked.thinkingLevels,
             createdAt: tracked.createdAt,
             updatedAt: tracked.updatedAt,
         }
+    }
+
+    private async loadPersistedSession(
+        sessionId: string,
+    ): Promise<TrackedSession | null> {
+        if (!this.supportsLoadSession) return null
+        const tryLoad = (cwd: string) =>
+            this.rpcRequest(
+                'session/load',
+                {
+                    sessionId,
+                    cwd,
+                    mcpServers: this.options.mcpServers || [],
+                },
+                this.options.handshakeTimeoutMs ?? 30000,
+            )
+
+        let resolvedCwd = this.options.defaultCwd
+        let loadRes: any
+        try {
+            loadRes = await tryLoad(resolvedCwd)
+        } catch (err) {
+            const hintedDir =
+                typeof (err as RpcErrorWithData)?.data?.directory === 'string'
+                    ? String((err as RpcErrorWithData).data.directory).trim()
+                    : ''
+            if (!hintedDir || hintedDir === resolvedCwd) {
+                return null
+            }
+            try {
+                resolvedCwd = hintedDir
+                loadRes = await tryLoad(resolvedCwd)
+            } catch {
+                return null
+            }
+        }
+
+        const advertised = parseConfigOptions(loadRes)
+        this.applyParsedConfig(advertised)
+        const now = Date.now()
+        const session: TrackedSession = {
+            id: sessionId,
+            title: sessionId,
+            cwd: resolvedCwd,
+            access: 'build',
+            model: advertised.defaultModel || this.defaultModelRef,
+            thinking:
+                advertised.defaultThinking ||
+                this.defaultThinkingLevel ||
+                undefined,
+            thinkingLevels: this.advertisedThinkingLevels.length
+                ? [...this.advertisedThinkingLevels]
+                : undefined,
+            status: 'idle',
+            createdAt: now,
+            updatedAt: now,
+            turns: new Map(),
+            nextTurn: 1,
+        }
+        this.sessions.set(sessionId, session)
+        return session
     }
 
     private async submitPrompt(
@@ -530,7 +892,10 @@ export class AcpBackend implements AgentBackend {
         images: ChatImage[] = [],
     ): Promise<number> {
         await this.ensureConnected()
-        const session = this.sessions.get(sessionId)
+        let session = this.sessions.get(sessionId)
+        if (!session) {
+            session = (await this.loadPersistedSession(sessionId)) || undefined
+        }
         if (!session) {
             throw Error(`E_NOT_FOUND: unknown ACP session ${sessionId}`)
         }
@@ -575,6 +940,9 @@ export class AcpBackend implements AgentBackend {
                         turnState.chunks.push(res.output)
                     }
                     turnState.state = 'done'
+                    if (turnNumber === 1 && session.title) {
+                        void this.syncSessionTitle(session)
+                    }
                 }
                 session.status = 'idle'
                 session.updatedAt = Date.now()
@@ -642,11 +1010,23 @@ export class AcpBackend implements AgentBackend {
         if (!session) {
             throw Error(`E_NOT_FOUND: unknown ACP session ${sessionId}`)
         }
-        await this.rpcRequest(
-            'session/set_model',
-            { sessionId, modelId: modelRef },
-            this.options.handshakeTimeoutMs ?? 15000,
-        )
+        if (this.modelConfigId) {
+            await this.rpcRequest(
+                'session/set_config_option',
+                {
+                    sessionId,
+                    configId: this.modelConfigId,
+                    value: modelRef,
+                },
+                this.options.handshakeTimeoutMs ?? 15000,
+            )
+        } else {
+            await this.rpcRequest(
+                'session/set_model',
+                { sessionId, modelId: modelRef },
+                this.options.handshakeTimeoutMs ?? 15000,
+            )
+        }
         session.model = modelRef
         session.updatedAt = Date.now()
     }

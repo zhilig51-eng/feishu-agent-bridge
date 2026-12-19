@@ -835,23 +835,37 @@ export async function dispatch(
                     return
                 }
                 const agent = requireAgent()
-                if (images.length) {
-                    try {
-                        j.turn = await agent.sendImages!(
-                            session,
-                            prompt,
-                            images,
-                        )
-                    } catch (err) {
-                        if (String(err).includes('E_UNSUPPORTED_MODEL'))
-                            j.answer = await mediaNotice(
-                                'imageModelUnsupported',
-                            )
-                        else if (/E_INVALID_ARGUMENT|E_LIMIT/.test(String(err)))
-                            j.answer = await mediaNotice('imageUnavailable')
-                        else throw err
+                const sendToSession = async (targetSession: string) => {
+                    if (images.length) {
+                        return agent.sendImages!(targetSession, prompt, images)
                     }
-                } else j.turn = await agent.sendMessage(session, prompt)
+                    return agent.sendMessage(targetSession, prompt)
+                }
+                try {
+                    j.turn = await sendToSession(session)
+                } catch (err) {
+                    if (String(err).includes('E_NOT_FOUND')) {
+                        // Persisted session no longer exists on the agent backend; self-heal with a fresh session.
+                        session = await createFreshSession(a, j.scope, {
+                            title: resolveTitle,
+                            access: chatAccess,
+                        })
+                        j.session = session
+                        j.turn = await sendToSession(session)
+                    } else if (
+                        images.length &&
+                        String(err).includes('E_UNSUPPORTED_MODEL')
+                    ) {
+                        j.answer = await mediaNotice('imageModelUnsupported')
+                    } else if (
+                        images.length &&
+                        /E_INVALID_ARGUMENT|E_LIMIT/.test(String(err))
+                    ) {
+                        j.answer = await mediaNotice('imageUnavailable')
+                    } else {
+                        throw err
+                    }
+                }
                 if (!j.turn && !j.answer) throw Error('turn')
             }
         }

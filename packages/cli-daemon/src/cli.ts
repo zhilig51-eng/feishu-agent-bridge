@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
     background,
@@ -164,6 +165,7 @@ Start options:
                                 --acp "opencode acp"
                                 --acp "gemini --experimental-acp"
   -w, --workspace <dir>       Expose a local project directory (repeatable; defaults to cwd)
+  --isolated-workspaces       Create an isolated empty managed folder per Feishu chat/topic
   --brand <name>              Assistant display name in Feishu cards (default: Agent)
   --locale <zh-Hans|en>       Default reply language (default: zh-Hans)
   --permission <policy>       by-access (default) | auto-allow | deny-all
@@ -315,9 +317,22 @@ async function cmdStart(
     const linkedWorkspaces = workspaces.length
         ? workspaces.map((p) => resolve(p))
         : [process.cwd()]
+    for (const dir of linkedWorkspaces) {
+        try {
+            const info = await stat(dir)
+            if (!info.isDirectory()) {
+                console.error(`Error: --workspace is not a directory: ${dir}`)
+                return 1
+            }
+        } catch {
+            console.error(`Error: --workspace directory does not exist: ${dir}`)
+            return 1
+        }
+    }
     const brandName = flagString(flags, 'brand') || 'Agent'
     const locale = flagString(flags, 'locale') || 'zh-Hans'
     const allowAll = flagBool(flags, 'allow-all')
+    const isolatedWorkspaces = flagBool(flags, 'isolated-workspaces')
     const permRaw = flagString(flags, 'permission') || 'by-access'
     const permissionPolicy: AcpPermissionPolicy =
         permRaw === 'auto-allow' || permRaw === 'deny-all'
@@ -328,6 +343,7 @@ async function cmdStart(
     const runtime = createNodeRuntime({
         dataDir,
         workspaces: linkedWorkspaces,
+        isolatedWorkspaces,
         config: {
             brandName,
             hostName: 'Feishu Agent Bridge',

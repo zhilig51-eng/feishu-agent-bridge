@@ -44,6 +44,8 @@ export interface RuntimeConfig {
     loadLocaleAsset?: (locale: 'en' | 'zh-Hans') => Promise<string | null>
     /** Default whitelist posture when policy.whitelistEnabled is unset. */
     defaultWhitelistEnabled?: boolean
+    /** Optional default workspace ID for new scopes (e.g. CLI --workspace) instead of auto-creating empty managed folders. */
+    defaultWorkspaceId?: string
     /** Media and concurrency caps. */
     limits?: RuntimeLimits
 }

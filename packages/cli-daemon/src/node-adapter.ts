@@ -36,6 +36,7 @@ import {
 
 export interface NodeWorkspaceFS extends WorkspaceFS {
     resolveWorkspaceDir(workspaceId: string): string | undefined
+    defaultLinkedWorkspaceId?: string
 }
 
 export interface NodeAdapterOptions {
@@ -43,6 +44,8 @@ export interface NodeAdapterOptions {
     dataDir?: string
     /** User project directories exposed as selectable workspaces in Feishu. */
     workspaces?: string[]
+    /** Create an isolated empty managed directory per Feishu scope instead of defaulting to the first --workspace. */
+    isolatedWorkspaces?: boolean
     /** Extra directories permitted for feishu_send_file local uploads. */
     allowedReadRoots?: string[]
     /** Allow FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_OWNER_OPEN_ID env fallback (default true). */
@@ -555,6 +558,7 @@ export function createLocalWorkspaceFS(options: {
 
     const fsAdapter: NodeWorkspaceFS = {
         resolveWorkspaceDir,
+        defaultLinkedWorkspaceId: linked[0]?.id,
 
         async listWorkspaces(): Promise<WorkspaceInfo[]> {
             await ensureIndexLoaded()
@@ -737,6 +741,11 @@ export function createNodeRuntime(options: NodeAdapterOptions = {}): {
                   ...(accountsOrigin ? { accountsOrigin } : {}),
               }
             : undefined
+    const defaultWorkspaceId =
+        options.config?.defaultWorkspaceId ??
+        (options.isolatedWorkspaces
+            ? undefined
+            : workspace.defaultLinkedWorkspaceId)
     const config: RuntimeConfig = {
         brandName: options.config?.brandName || 'Agent',
         hostName: options.config?.hostName || 'Feishu Agent Bridge',
@@ -746,6 +755,7 @@ export function createNodeRuntime(options: NodeAdapterOptions = {}): {
             options.config?.registrationSource || 'feishu-agent-bridge',
         defaultWhitelistEnabled:
             options.config?.defaultWhitelistEnabled ?? true,
+        defaultWorkspaceId,
         limits: {
             maxInlineImageBytes:
                 options.config?.limits?.maxInlineImageBytes ?? 2 * 1024 * 1024,

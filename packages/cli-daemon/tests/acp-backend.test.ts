@@ -118,4 +118,26 @@ describe('AcpBackend (JSON-RPC 2.0 over stdio)', () => {
         expect(reply.error).toBeUndefined()
         expect((await acp.getStatus(sess.id))?.busy).toBe(false)
     })
+
+    test('reports clear errors for missing ACP command or nonexistent workspace', async () => {
+        const missingCmd = new AcpBackend({
+            command: ['nonexistent-acp-binary-xyz-12345'],
+            resolveWorkspacePath: () => undefined,
+            defaultCwd: process.cwd(),
+        })
+        activeBackends.push(missingCmd)
+        await expect(missingCmd.ensureConnected()).rejects.toThrow(
+            'ACP command not found: "nonexistent-acp-binary-xyz-12345"',
+        )
+
+        const badCwd = new AcpBackend({
+            command: [process.execPath, 'run', mockAgentPath],
+            resolveWorkspacePath: () => undefined,
+            defaultCwd: '/path/that/does/not/exist/fab-test',
+        })
+        activeBackends.push(badCwd)
+        await expect(badCwd.ensureConnected()).rejects.toThrow(
+            'ACP working directory does not exist',
+        )
+    })
 })
