@@ -449,9 +449,74 @@ export class AcpBackend implements AgentBackend {
         )
     }
 
+    private isDshCommand(): boolean {
+        return /^dsh(?:\.(?:cmd|exe|bat))?$/i.test(
+            basename(this.options.command[0] || ''),
+        )
+    }
+
+    private hasActiveTurn(): boolean {
+        for (const sess of this.sessions.values()) {
+            if (sess.activeTurn && sess.activeTurn.state === 'pending') {
+                return true
+            }
+        }
+        return false
+    }
+
+    private async retireFallbackChild(): Promise<void> {
+        const child = this.child
+        if (!child) return
+        this.child = null
+        this.initPromise = null
+        this.sessions.clear()
+        this.agentName = ''
+        if (!child.killed && child.exitCode === null) {
+            try {
+                child.stdin.end()
+            } catch {}
+            try {
+                child.kill('SIGTERM')
+            } catch {}
+            await new Promise<void>((resolveExit) => {
+                const timer = setTimeout(() => {
+                    try {
+                        child.kill('SIGKILL')
+                    } catch {}
+                    resolveExit()
+                }, 1000)
+                child.once('exit', () => {
+                    clearTimeout(timer)
+                    resolveExit()
+                })
+            })
+        }
+    }
+
     async ensureConnected(): Promise<void> {
         if (this.closed) {
             throw Error('AcpBackend has been closed.')
+        }
+        // If currently running fallback `dsh --profile acp` subprocess while idle,
+        // automatically upgrade to DeepSeek Harness Desktop live plugin as soon as it appears.
+        if (
+            !this.socket &&
+            this.child &&
+            !this.child.killed &&
+            this.child.exitCode === null &&
+            this.isDshCommand() &&
+            !this.hasActiveTurn()
+        ) {
+            const discovery = await readLiveDshDesktopDiscovery(
+                this.options.dshHome,
+            )
+            if (discovery) {
+                this.options.logger?.info?.(
+                    '[acp] DeepSeek Harness Desktop plugin detected; upgrading from fallback CLI to live Desktop sync',
+                    { port: discovery.port },
+                )
+                await this.retireFallbackChild()
+            }
         }
         if (this.isTransportAlive()) {
             if (this.initPromise) return this.initPromise
