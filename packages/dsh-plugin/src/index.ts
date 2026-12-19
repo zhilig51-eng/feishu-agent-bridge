@@ -680,6 +680,35 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
         } catch {}
     }
 
+    async function resolveDefaultSelection(
+        preferred?: ModelSelection,
+    ): Promise<ModelSelection | undefined> {
+        const providers = ctx.llm.listProviders()
+        const providerIds = new Set(providers.map((p) => p.id))
+        const candidates = [
+            preferred,
+            getOptionalService(ctx, 'agentDefaultModel')?.currentSelection(),
+        ]
+        for (const cand of candidates) {
+            if (
+                cand?.provider &&
+                cand?.model &&
+                (providerIds.size === 0 || providerIds.has(cand.provider))
+            ) {
+                return { ...cand }
+            }
+        }
+        for (const prov of providers) {
+            try {
+                const models = await ctx.llm.listModels(prov.id)
+                if (models.length && models[0]?.id) {
+                    return { provider: prov.id, model: models[0].id }
+                }
+            } catch {}
+        }
+        return candidates.find((c) => c?.provider && c?.model)
+    }
+
     async function resolveOrResumeAgent(
         sessionId: string,
         cwd?: string,
@@ -692,8 +721,21 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
             if (cwd) await attachToWorkspace(cwd, sessionId)
             return existing
         }
+        const state = ensureManagedState(sessionId)
+        const def = await resolveDefaultSelection(state.selection.current)
+        if (def && !state.selection.current) {
+            state.selection.current = { ...def }
+        }
         const handle = await ctx.agents.resume({
             resumeSessionId: sessionId,
+            ...(def?.provider && def?.model
+                ? {
+                      agentOptions: {
+                          provider: def.provider,
+                          model: def.model,
+                      },
+                  }
+                : {}),
             setup: (agentCtx) => {
                 installSessionHooks(agentCtx, sessionId)
             },
@@ -881,10 +923,9 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                 typeof params?.title === 'string' ? params.title.trim() : ''
             const access = String(params?.access || 'build')
             const sessionId = `session-${randomUUID()}`
-            const def = getOptionalService(
-                ctx,
-                'agentDefaultModel',
-            )?.currentSelection()
+            const def = await resolveDefaultSelection()
+            const state = ensureManagedState(sessionId)
+            if (def) state.selection.current = { ...def }
 
             const handle = await ctx.agents.create({
                 sessionId,
@@ -926,7 +967,6 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                 } catch {}
             }
 
-            const state = ensureManagedState(sessionId)
             const configOptions = await buildConfigOptions(
                 state.selection.current,
             )
