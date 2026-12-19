@@ -53,8 +53,8 @@ jobs:
           TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
         with:
           projectPath: packages/desktop
-          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: 'Feishu Agent Bridge ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          tagName: "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          releaseName: "Feishu Agent Bridge ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: |
             ## Feishu Agent Bridge Desktop
 
