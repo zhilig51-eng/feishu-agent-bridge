@@ -102,7 +102,7 @@ const MUTATING_TOOL_KINDS = new Set([
     'other',
 ])
 
-async function findLatestOpenCodeAppCli(): Promise<string[]> {
+export async function findLatestOpenCodeAppCli(): Promise<string[]> {
     const candidates: string[] = []
     if (process.platform === 'darwin') {
         const home = homedir()
@@ -132,19 +132,72 @@ async function findLatestOpenCodeAppCli(): Promise<string[]> {
     return candidates
 }
 
+export function findDeepSeekHarnessCliCandidates(): string[] {
+    const candidates: string[] = []
+    const home = homedir()
+    if (process.platform === 'darwin') {
+        candidates.push(
+            '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+            join(
+                home,
+                'Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+            ),
+        )
+    } else if (process.platform === 'win32') {
+        const localAppData = process.env.LOCALAPPDATA || ''
+        const programFiles = process.env.ProgramFiles || ''
+        if (localAppData) {
+            candidates.push(
+                join(
+                    localAppData,
+                    'Programs',
+                    'DeepSeek Harness',
+                    'resources',
+                    'runtime',
+                    'cli',
+                    'bin',
+                    'dsh.cmd',
+                ),
+            )
+        }
+        if (programFiles) {
+            candidates.push(
+                join(
+                    programFiles,
+                    'DeepSeek Harness',
+                    'resources',
+                    'runtime',
+                    'cli',
+                    'bin',
+                    'dsh.cmd',
+                ),
+            )
+        }
+    }
+    return candidates
+}
+
 async function resolveAcpBinary(bin: string): Promise<string> {
     if (bin.includes('/') || bin.includes('\\')) return bin
-    if (bin !== 'opencode') return bin
+    if (bin !== 'opencode' && bin !== 'dsh') return bin
     const pathDirs = (process.env.PATH || '')
         .split(process.platform === 'win32' ? ';' : ':')
         .filter(Boolean)
+    const names =
+        process.platform === 'win32' ? [`${bin}.cmd`, `${bin}.exe`, bin] : [bin]
     for (const dir of pathDirs) {
-        try {
-            await access(join(dir, bin), constants.X_OK)
-            return bin
-        } catch {}
+        for (const name of names) {
+            try {
+                await access(join(dir, name), constants.X_OK)
+                return join(dir, name)
+            } catch {}
+        }
     }
-    for (const candidate of await findLatestOpenCodeAppCli()) {
+    const extraCandidates =
+        bin === 'opencode'
+            ? await findLatestOpenCodeAppCli()
+            : findDeepSeekHarnessCliCandidates()
+    for (const candidate of extraCandidates) {
         try {
             await access(candidate, constants.X_OK)
             return candidate
@@ -166,7 +219,31 @@ function extractTextFromContent(content: any): string {
     return ''
 }
 
-function parseConfigOptions(payload: any): ParsedConfigOptions {
+function flattenSelectOptions(
+    rawOptions: unknown[],
+): { item: any; groupName?: string }[] {
+    const out: { item: any; groupName?: string }[] = []
+    for (const entry of rawOptions) {
+        if (!entry || typeof entry !== 'object') continue
+        const rec = entry as Record<string, unknown>
+        if (Array.isArray(rec.options)) {
+            const groupName = String(rec.name || rec.group || '').trim()
+            for (const child of rec.options) {
+                if (child && typeof child === 'object') {
+                    out.push({
+                        item: child,
+                        ...(groupName ? { groupName } : {}),
+                    })
+                }
+            }
+            continue
+        }
+        out.push({ item: rec })
+    }
+    return out
+}
+
+export function parseConfigOptions(payload: any): ParsedConfigOptions {
     let modelConfigId = ''
     let thinkingConfigId = ''
     let modeConfigId = ''
@@ -184,29 +261,41 @@ function parseConfigOptions(payload: any): ParsedConfigOptions {
         const category = String(opt.category || '')
             .trim()
             .toLowerCase()
-        const options = Array.isArray(opt.options) ? opt.options : []
+        const options = Array.isArray(opt.options)
+            ? flattenSelectOptions(opt.options)
+            : []
         const currentVal = String(opt.currentValue || '').trim()
 
         if (category === 'model' || id === 'model') {
             modelConfigId = id || 'model'
             if (currentVal) defaultModel = currentVal
-            for (const item of options) {
+            for (const { item, groupName } of options) {
                 const ref = String(item?.value || item?.id || '').trim()
                 if (!ref) continue
                 const name = String(item?.name || item?.label || ref).trim()
-                models.push({ ref, id: ref, name, label: name })
+                const provider =
+                    String(item?.provider || groupName || '').trim() ||
+                    undefined
+                models.push({
+                    ref,
+                    id: ref,
+                    name,
+                    label: name,
+                    ...(provider ? { provider } : {}),
+                })
             }
         } else if (
             category === 'thought_level' ||
             category === 'thinking' ||
             id === 'effort' ||
-            id === 'thinking'
+            id === 'thinking' ||
+            id === 'reasoning_effort'
         ) {
             thinkingConfigId = id
             if (currentVal && currentVal !== 'default') {
                 defaultThinking = currentVal.toLowerCase()
             }
-            for (const item of options) {
+            for (const { item } of options) {
                 const val = String(item?.value || '')
                     .trim()
                     .toLowerCase()
@@ -285,6 +374,7 @@ export class AcpBackend implements AgentBackend {
     private closed = false
     private supportsImages = false
     private supportsLoadSession = false
+    private supportsResumeSession = false
     private resolvedBin = ''
     private agentName = ''
     private advertisedModels: AgentModelInfo[] = []
@@ -384,14 +474,29 @@ export class AcpBackend implements AgentBackend {
             )
         }
 
-        const child = spawn(bin, args, {
-            cwd: this.options.defaultCwd,
-            env: {
-                ...process.env,
-                ...(this.options.env || {}),
-            },
-            stdio: ['pipe', 'pipe', 'pipe'],
-        })
+        const isWinCmd =
+            process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
+        const child = isWinCmd
+            ? spawn(
+                  process.env.ComSpec || 'cmd.exe',
+                  ['/d', '/c', bin, ...args],
+                  {
+                      cwd: this.options.defaultCwd,
+                      env: {
+                          ...process.env,
+                          ...(this.options.env || {}),
+                      },
+                      stdio: ['pipe', 'pipe', 'pipe'],
+                  },
+              )
+            : spawn(bin, args, {
+                  cwd: this.options.defaultCwd,
+                  env: {
+                      ...process.env,
+                      ...(this.options.env || {}),
+                  },
+                  stdio: ['pipe', 'pipe', 'pipe'],
+              })
         this.child = child
         this.stdoutBuffer = ''
         this.stderrTail = []
@@ -515,6 +620,9 @@ export class AcpBackend implements AgentBackend {
         )
         this.supportsLoadSession = Boolean(
             initRes?.agentCapabilities?.loadSession,
+        )
+        this.supportsResumeSession = Boolean(
+            initRes?.agentCapabilities?.sessionCapabilities?.resume,
         )
         this.agentName = String(initRes?.agentInfo?.name || '').trim()
         this.applyParsedConfig(parseConfigOptions(initRes))
@@ -995,10 +1103,15 @@ export class AcpBackend implements AgentBackend {
     private async loadPersistedSession(
         sessionId: string,
     ): Promise<TrackedSession | null> {
-        if (!this.supportsLoadSession) return null
+        const method = this.supportsLoadSession
+            ? 'session/load'
+            : this.supportsResumeSession
+              ? 'session/resume'
+              : ''
+        if (!method) return null
         const tryLoad = (cwd: string) =>
             this.rpcRequest(
-                'session/load',
+                method,
                 {
                     sessionId,
                     cwd,

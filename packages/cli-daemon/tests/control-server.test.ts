@@ -22,6 +22,7 @@ describe('Desktop control server API', () => {
         const agents = await detectLocalAgents()
         expect(agents.map((a) => a.id)).toEqual([
             'opencode',
+            'deepseek-harness',
             'claude-code',
             'codex',
             'gemini-cli',

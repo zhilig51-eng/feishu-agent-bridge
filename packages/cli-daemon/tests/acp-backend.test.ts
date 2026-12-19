@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
-import { AcpBackend } from '../src/acp-backend'
+import { AcpBackend, parseConfigOptions } from '../src/acp-backend'
 
 const mockAgentPath = join(import.meta.dir, 'mock-acp-agent.ts')
 const activeBackends: AcpBackend[] = []
@@ -139,5 +139,95 @@ describe('AcpBackend (JSON-RPC 2.0 over stdio)', () => {
         await expect(badCwd.ensureConnected()).rejects.toThrow(
             'ACP working directory does not exist',
         )
+    })
+
+    test('parseConfigOptions flattens grouped model select options and reasoning_effort (DeepSeek Harness shape)', () => {
+        const parsed = parseConfigOptions({
+            configOptions: [
+                {
+                    id: 'model',
+                    name: 'Model',
+                    category: 'model',
+                    type: 'select',
+                    currentValue: '["deepseek-official","deepseek-v4-flash"]',
+                    options: [
+                        {
+                            group: 'deepseek-official',
+                            name: 'DeepSeek API',
+                            options: [
+                                {
+                                    value: '["deepseek-official","deepseek-v4-flash"]',
+                                    name: 'deepseek-v4-flash',
+                                },
+                                {
+                                    value: '["deepseek-official","deepseek-v4-pro"]',
+                                    name: 'DeepSeek-V4-Pro',
+                                },
+                            ],
+                        },
+                        {
+                            group: 'deepseek-account',
+                            name: 'DeepSeek Account',
+                            options: [
+                                {
+                                    value: '["deepseek-account","deepseek-v4-pro"]',
+                                    name: 'DeepSeek-V4-Pro',
+                                },
+                            ],
+                        },
+                    ],
+                },
+                {
+                    id: 'reasoning_effort',
+                    name: 'Reasoning effort',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'high',
+                    options: [
+                        { value: 'off', name: 'Off' },
+                        { value: 'low', name: 'Low' },
+                        { value: 'high', name: 'High' },
+                        { value: 'max', name: 'Max' },
+                    ],
+                },
+            ],
+        })
+
+        expect(parsed.modelConfigId).toBe('model')
+        expect(parsed.thinkingConfigId).toBe('reasoning_effort')
+        expect(parsed.defaultModel).toBe(
+            '["deepseek-official","deepseek-v4-flash"]',
+        )
+        expect(parsed.defaultThinking).toBe('high')
+        expect(parsed.thinkingLevels).toEqual(['off', 'low', 'high', 'max'])
+        expect(parsed.models).toEqual([
+            {
+                ref: '["deepseek-official","deepseek-v4-flash"]',
+                id: '["deepseek-official","deepseek-v4-flash"]',
+                name: 'deepseek-v4-flash',
+                label: 'deepseek-v4-flash',
+                provider: 'DeepSeek API',
+                thinkingLevels: ['off', 'low', 'high', 'max'],
+                defaultThinking: 'high',
+            },
+            {
+                ref: '["deepseek-official","deepseek-v4-pro"]',
+                id: '["deepseek-official","deepseek-v4-pro"]',
+                name: 'DeepSeek-V4-Pro',
+                label: 'DeepSeek-V4-Pro',
+                provider: 'DeepSeek API',
+                thinkingLevels: ['off', 'low', 'high', 'max'],
+                defaultThinking: 'high',
+            },
+            {
+                ref: '["deepseek-account","deepseek-v4-pro"]',
+                id: '["deepseek-account","deepseek-v4-pro"]',
+                name: 'DeepSeek-V4-Pro',
+                label: 'DeepSeek-V4-Pro',
+                provider: 'DeepSeek Account',
+                thinkingLevels: ['off', 'low', 'high', 'max'],
+                defaultThinking: 'high',
+            },
+        ])
     })
 })

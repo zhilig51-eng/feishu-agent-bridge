@@ -42,7 +42,12 @@ import {
     type McpJsonRpcResponse,
     type WhitelistEntry,
 } from '@feishu-agent-bridge/core'
-import { AcpBackend, type AcpPermissionPolicy } from './acp-backend'
+import {
+    AcpBackend,
+    findDeepSeekHarnessCliCandidates,
+    findLatestOpenCodeAppCli,
+    type AcpPermissionPolicy,
+} from './acp-backend'
 import { parseCommandLine } from './cli'
 import { createNodeRuntime, defaultDataDir } from './node-adapter'
 
@@ -96,14 +101,18 @@ async function findExecutable(
         '/usr/local/bin',
     ]
     const seen = new Set<string>()
+    const names =
+        process.platform === 'win32' ? [`${bin}.cmd`, `${bin}.exe`, bin] : [bin]
     for (const dir of commonDirs) {
-        const candidate = join(dir, bin)
-        if (seen.has(candidate)) continue
-        seen.add(candidate)
-        try {
-            await access(candidate, constants.X_OK)
-            return candidate
-        } catch {}
+        for (const name of names) {
+            const candidate = join(dir, name)
+            if (seen.has(candidate)) continue
+            seen.add(candidate)
+            try {
+                await access(candidate, constants.X_OK)
+                return candidate
+            } catch {}
+        }
     }
     for (const extra of extraPaths) {
         try {
@@ -115,14 +124,16 @@ async function findExecutable(
 }
 
 export async function detectLocalAgents(): Promise<DetectedAgent[]> {
-    const [opencode, claude, codex, gemini] = await Promise.all([
-        findExecutable('opencode', [
-            '/Applications/OpenCode.app/Contents/Resources/opencode-cli',
-        ]),
-        findExecutable('claude'),
-        findExecutable('codex'),
-        findExecutable('gemini'),
-    ])
+    const openCodeExtra = await findLatestOpenCodeAppCli()
+    const deepSeekExtra = findDeepSeekHarnessCliCandidates()
+    const [opencode, deepseekHarness, claude, codex, gemini] =
+        await Promise.all([
+            findExecutable('opencode', openCodeExtra),
+            findExecutable('dsh', deepSeekExtra),
+            findExecutable('claude'),
+            findExecutable('codex'),
+            findExecutable('gemini'),
+        ])
     return [
         {
             id: 'opencode',
@@ -131,6 +142,14 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
             installed: Boolean(opencode),
             ...(opencode ? { binaryPath: opencode } : {}),
             hint: '原生 ACP，支持多模型与思考强度切换',
+        },
+        {
+            id: 'deepseek-harness',
+            name: 'DeepSeek Harness',
+            command: 'dsh --profile acp',
+            installed: Boolean(deepseekHarness),
+            ...(deepseekHarness ? { binaryPath: deepseekHarness } : {}),
+            hint: '原生 ACP，支持 DeepSeek 多模型与思考强度切换',
         },
         {
             id: 'claude-code',

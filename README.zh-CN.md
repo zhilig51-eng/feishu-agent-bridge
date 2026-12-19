@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/github/v/release/zhilig51-eng/feishu-agent-bridge)](https://github.com/zhilig51-eng/feishu-agent-bridge/releases)
 
-在手机或电脑端飞书 / Lark 里直接 `@机器人`，即可远程操控本机或服务器上的 AI 编程助手（OpenCode、Claude Code ACP、Codex ACP、Gemini CLI，以及任何支持 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 协议的 Agent）写代码、查日志、切换项目目录、切换模型与思考强度。
+在手机或电脑端飞书 / Lark 里直接 `@机器人`，即可远程操控本机或服务器上的 AI 编程助手（OpenCode、DeepSeek Harness、Claude Code ACP、Codex ACP、Gemini CLI，以及任何支持 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 协议的 Agent）写代码、查日志、切换项目目录、切换模型与思考强度。
 
 ---
 
@@ -41,7 +41,7 @@
 ### 桌面端 3 步上手
 
 1. 打开 **Feishu Agent Bridge**，进入 **「飞书账号」** → 点击 **「生成飞书二维码」**，用手机飞书扫码完成绑定；
-2. 进入 **「Agent 与 MCP」**，选择自动检测到的本机 Agent（如 OpenCode / Claude Code / Codex / Gemini CLI）；
+2. 进入 **「Agent 与 MCP」**，选择自动检测到的本机 Agent（如 OpenCode / DeepSeek Harness / Claude Code / Codex / Gemini CLI）；
 3. 回到 **「运行总览」**，点击 **「+ 选择文件夹…」** 添加你的项目目录，再点击 **「启动桥接」**，即可在飞书里找机器人对话。
 
 ---
@@ -109,6 +109,9 @@ bun run start login --manual \
 ```bash
 # OpenCode（macOS 上会自动识别 OpenCode.app 内置 CLI）
 bun run start start --acp "opencode acp" --workspace /path/to/your/project
+
+# DeepSeek Harness（自动识别 DeepSeek Harness.app 内置 dsh CLI）
+bun run start start --acp "dsh --profile acp" -w ~/projects/app
 
 # Claude Code ACP
 bun run start start --acp "npx -y @zed-industries/claude-code-acp" -w ~/projects/app
