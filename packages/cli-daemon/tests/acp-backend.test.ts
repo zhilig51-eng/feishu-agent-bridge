@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { apply as applyDshPlugin } from '../../dsh-plugin/src/index'
 import { AcpBackend, parseConfigOptions } from '../src/acp-backend'
+import {
+    getDshDesktopPluginStatus,
+    installDshDesktopPlugin,
+} from '../src/dsh-plugin-installer'
 
 const mockAgentPath = join(import.meta.dir, 'mock-acp-agent.ts')
 const activeBackends: AcpBackend[] = []
@@ -229,5 +236,184 @@ describe('AcpBackend (JSON-RPC 2.0 over stdio)', () => {
                 defaultThinking: 'high',
             },
         ])
+    })
+
+    test('installDshDesktopPlugin installs bundle and AcpBackend auto-connects to live Desktop plugin', async () => {
+        const dshHome = await mkdtemp(join(tmpdir(), 'fab-dsh-e2e-'))
+        const workspaceDir = await mkdtemp(join(tmpdir(), 'fab-dsh-ws-'))
+        const teardown: { fn?: () => void | Promise<void> } = {}
+        try {
+            // Seed minimal DeepSeek Harness desktop profile
+            const profileDir = join(dshHome, 'profiles/desktop')
+            await mkdir(profileDir, { recursive: true })
+            await writeFile(
+                join(profileDir, 'package.json'),
+                JSON.stringify({
+                    name: 'dsh-profile-desktop',
+                    private: true,
+                    dependencies: {},
+                    dsh: {
+                        profile: {
+                            bundles: [
+                                '@deepseek-ai/dsh-base',
+                                '@deepseek-ai/dsh-desktop-host',
+                            ],
+                        },
+                    },
+                }),
+            )
+
+            const before = await getDshDesktopPluginStatus(dshHome)
+            expect(before.installed).toBe(false)
+            expect(before.desktopProfileExists).toBe(true)
+
+            const afterInstall = await installDshDesktopPlugin(dshHome)
+            expect(afterInstall.installed).toBe(true)
+            expect(afterInstall.desktopBridgeReady).toBe(false)
+
+            const updatedPkg = JSON.parse(
+                await readFile(join(profileDir, 'package.json'), 'utf8'),
+            )
+            expect(updatedPkg.dsh.profile.bundles).toContain(
+                '@feishu-agent-bridge/dsh-plugin',
+            )
+
+            // Boot the plugin in-process to simulate live DeepSeek Harness Desktop
+            const listeners = new Map<string, Set<(...a: any[]) => any>>()
+            const attached: string[] = []
+            const renamed: Record<string, string> = {}
+            const liveAgents = new Map<string, any>()
+            const emit = (ev: string, ...args: any[]) => {
+                for (const fn of [...(listeners.get(ev) || [])]) fn(...args)
+            }
+            applyDshPlugin(
+                {
+                    agents: {
+                        async create(opts) {
+                            const session = {
+                                id: opts.sessionId,
+                                header: { cwd: opts.meta?.cwd },
+                            }
+                            const agentCtx: any = {
+                                on: () => () => {},
+                            }
+                            await opts.setup?.(agentCtx)
+                            const agent = {
+                                id: opts.sessionId,
+                                session,
+                                ctx: agentCtx,
+                                followup(msg: any) {
+                                    setTimeout(() => {
+                                        emit('session/event', session, {
+                                            type: 'assistant/chunk',
+                                            data: {
+                                                chunk: {
+                                                    type: 'text-delta',
+                                                    text: `dsh-live: ${msg.content[0].text}`,
+                                                },
+                                            },
+                                        })
+                                        emit('session/event', session, {
+                                            type: 'turn/end',
+                                            data: {
+                                                reason: { kind: 'completed' },
+                                            },
+                                        })
+                                    }, 10)
+                                },
+                                cancel() {},
+                            }
+                            liveAgents.set(opts.sessionId, agent)
+                            return { agent, dispose: async () => {} }
+                        },
+                        async resume(opts) {
+                            return this.create({
+                                sessionId: opts.resumeSessionId,
+                                meta: { cwd: workspaceDir },
+                                setup: opts.setup,
+                            })
+                        },
+                        get(id) {
+                            return liveAgents.get(id)
+                        },
+                    },
+                    llm: {
+                        listProviders: () => [
+                            { id: 'deepseek-official', name: 'DeepSeek API' },
+                        ],
+                        listModels: async () => [
+                            {
+                                provider: 'deepseek-official',
+                                id: 'deepseek-v4-pro',
+                                name: 'DeepSeek-V4-Pro',
+                            },
+                        ],
+                    },
+                    workspaceRegistry: {
+                        create: async (p) => ({
+                            id: 'ws_1',
+                            path: p,
+                            title: 'work',
+                            attachSession: async (sid) => {
+                                attached.push(sid)
+                            },
+                        }),
+                        resolveByPath: async () => undefined,
+                    },
+                    sessionTitle: {
+                        rename: (s, t) => {
+                            renamed[s.id] = t
+                        },
+                    },
+                    on(ev, fn) {
+                        let set = listeners.get(ev)
+                        if (!set) {
+                            set = new Set()
+                            listeners.set(ev, set)
+                        }
+                        set.add(fn)
+                        return () => set!.delete(fn)
+                    },
+                    effect(cb) {
+                        const d = cb()
+                        if (typeof d === 'function') teardown.fn = d
+                    },
+                },
+                { dshHome },
+            )
+
+            // Wait for discovery file
+            for (let i = 0; i < 40; i++) {
+                const st = await getDshDesktopPluginStatus(dshHome)
+                if (st.desktopBridgeReady) break
+                await new Promise((r) => setTimeout(r, 20))
+            }
+
+            const acp = new AcpBackend({
+                command: ['dsh', '--profile', 'acp'],
+                resolveWorkspacePath: () => workspaceDir,
+                defaultCwd: workspaceDir,
+                dshHome,
+            })
+            activeBackends.push(acp)
+
+            const sess = await acp.createSession({
+                workspaceId: 'ws_1',
+                title: '需求讨论(飞书)',
+                access: 'build',
+            })
+            expect(sess.id).toStartWith('session-')
+            expect(attached).toEqual([sess.id])
+            expect(renamed[sess.id]).toBe('需求讨论(飞书)')
+
+            const turn = await acp.sendMessage(sess.id, 'ping desktop')
+            const reply = await waitForTurn(acp, sess.id, turn)
+            expect(reply.state).toBe('done')
+            expect(reply.text).toBe('dsh-live: ping desktop')
+        } finally {
+            await teardown.fn?.()
+            await rm(dshHome, { recursive: true, force: true })
+            await rm(workspaceDir, { recursive: true, force: true })
+        }
     })
 })

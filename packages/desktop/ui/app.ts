@@ -58,6 +58,16 @@ interface WhitelistEntry {
     access: 'read' | 'build'
 }
 
+interface DshDesktopPluginStatus {
+    installed: boolean
+    installedVersion?: string
+    latestVersion: string
+    needsUpdate: boolean
+    desktopProfileExists: boolean
+    desktopBridgeReady: boolean
+    bridgePort?: number
+}
+
 interface BridgeSnapshot {
     account: {
         app: string
@@ -73,6 +83,7 @@ interface BridgeSnapshot {
     }
     config: DesktopConfig
     detectedAgents: DetectedAgent[]
+    dshDesktopPlugin?: DshDesktopPluginStatus
     policy: {
         groups: string[]
         groupWide: string[]
@@ -703,6 +714,51 @@ function renderAgent(s: BridgeSnapshot): string {
         })
         .join('')
 
+    const dshAgent = s.detectedAgents.find((a) => a.id === 'deepseek-harness')
+    const isDshSelected = /^dsh\b/i.test(s.config.acpCommand.trim())
+    const dshPlugin = s.dshDesktopPlugin
+    const dshSyncBanner =
+        (dshAgent?.installed || isDshSelected) && dshPlugin
+            ? (() => {
+                  let badge = `<span class="tag tag-muted">未安装</span>`
+                  let desc =
+                      '安装后，在飞书 @ 机器人会自动在 DeepSeek Harness 侧栏实时创建 `<话题名>(飞书)` 会话并同步流式对话。'
+                  let btnLabel = '一键安装桌面同步插件'
+                  let showBtn = true
+                  if (dshPlugin.desktopBridgeReady) {
+                      badge = `<span class="tag tag-ok">实时同步已就绪</span>`
+                      desc = dshPlugin.needsUpdate
+                          ? `已连接 DeepSeek Harness 桌面端（端口 ${dshPlugin.bridgePort}），有新版本 v${dshPlugin.latestVersion} 可更新。`
+                          : `已连接 DeepSeek Harness 桌面端（端口 ${dshPlugin.bridgePort}），飞书会话将实时同步显示在桌面侧栏。`
+                      btnLabel = '更新同步插件'
+                      showBtn = dshPlugin.needsUpdate
+                  } else if (dshPlugin.installed) {
+                      badge = `<span class="tag tag-warn">待重启 DeepSeek Harness</span>`
+                      desc =
+                          '桌面同步插件已安装。打开或重启 DeepSeek Harness 后即可启用实时同步（未打开时自动回退后台 ACP）。'
+                      btnLabel = dshPlugin.needsUpdate
+                          ? '更新同步插件'
+                          : '重新安装插件'
+                  }
+                  return `
+                    <div class="dsh-sync-box">
+                        <div class="row-main">
+                            <div class="dsh-sync-title">
+                                <span>DeepSeek Harness 桌面实时同步插件</span>
+                                ${badge}
+                            </div>
+                            <div class="row-sub">${esc(desc)}</div>
+                        </div>
+                        ${
+                            showBtn
+                                ? `<button class="btn btn-sm" data-action="install-dsh-plugin" ${busyAction ? 'disabled' : ''}>${btnLabel}</button>`
+                                : ''
+                        }
+                    </div>
+                  `
+              })()
+            : ''
+
     return `
         <div class="page-header">
             <h1 class="page-title">Agent 与 MCP</h1>
@@ -712,6 +768,7 @@ function renderAgent(s: BridgeSnapshot): string {
         <section class="card">
             <h2 class="card-title">选择 ACP Agent</h2>
             <div class="agent-grid">${cards}</div>
+            ${dshSyncBanner}
             <div class="field">
                 <label for="cfg-acp">自定义 ACP 启动命令</label>
                 <input id="cfg-acp" class="input mono" value="${esc(s.config.acpCommand)}" placeholder="例如：opencode acp" />
@@ -1009,6 +1066,17 @@ viewRoot.addEventListener('click', async (ev) => {
             if (nameInput) nameInput.value = ''
             showToast(`已添加 ${name || id}`)
             return
+        } else if (action === 'install-dsh-plugin') {
+            busyAction = true
+            render()
+            const res = await api<{
+                ok: boolean
+                state: BridgeSnapshot
+            }>('/api/dsh-plugin/install', { method: 'POST' })
+            state = res.state
+            busyAction = false
+            render()
+            showToast('已安装桌面同步插件，请重启 DeepSeek Harness 使其生效')
         } else if (action === 'rescan-agents') {
             await api('/api/agents/rescan', { method: 'POST' })
             await refreshState()

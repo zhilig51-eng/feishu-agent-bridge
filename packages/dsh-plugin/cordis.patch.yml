@@ -1,0 +1,3 @@
+- insert:
+    - id: feishu-agent-bridge-acp
+      name: '@feishu-agent-bridge/dsh-plugin'

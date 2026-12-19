@@ -49,6 +49,10 @@ import {
     type AcpPermissionPolicy,
 } from './acp-backend'
 import { parseCommandLine } from './cli'
+import {
+    getDshDesktopPluginStatus,
+    installDshDesktopPlugin,
+} from './dsh-plugin-installer'
 import { createNodeRuntime, defaultDataDir } from './node-adapter'
 
 export interface DetectedAgent {
@@ -334,6 +338,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 [],
             )
         }
+        const dshDesktopPlugin = await getDshDesktopPluginStatus()
         return {
             account: account
                 ? {
@@ -352,6 +357,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
             },
             config,
             detectedAgents,
+            dshDesktopPlugin,
             policy: {
                 groups: policy.groups || [],
                 groupWide: policy.groupWide || [],
@@ -722,6 +728,23 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                     pushLog('info', `已手动绑定飞书应用 ${app} (${region})`)
                     await notifyState()
                     return json(req, { ok: true, state: await getSnapshot() })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/dsh-plugin/install'
+                ) {
+                    const status = await installDshDesktopPlugin()
+                    pushLog(
+                        'info',
+                        `已安装 DeepSeek Harness 桌面实时同步插件 v${status.latestVersion}（重启 DeepSeek Harness 生效）`,
+                    )
+                    await notifyState()
+                    return json(req, {
+                        ok: true,
+                        dshDesktopPlugin: status,
+                        state: await getSnapshot(),
+                    })
                 }
 
                 if (req.method === 'POST' && url.pathname === '/api/logout') {

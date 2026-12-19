@@ -506,6 +506,30 @@ pre,
     gap: 8px;
 }
 
+.dsh-sync-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+}
+
+.dsh-sync-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.tag-warn {
+    background: var(--warn-bg);
+    color: var(--warn);
+}
+
 .field {
     display: flex;
     flex-direction: column;

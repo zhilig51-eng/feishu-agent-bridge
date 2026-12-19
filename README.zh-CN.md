@@ -68,7 +68,8 @@ feishu-agent-bridge/
 │   ├── feishu-core/     # 纯 TS 核心库（零外部运行时依赖）
 │   │                    # 5 大端口：RuntimeConfig, Transport, StateStore, WorkspaceFS, AgentBackend
 │   ├── mcp-server/      # 零依赖 stdio MCP Server，暴露 5 个 feishu_* 工具
-│   ├── cli-daemon/      # Node/Bun 适配器 + ACP stdio 后端 + CLI 守护进程 + 本地控制 API
+│   ├── cli-daemon/      # Node/Bun 适配器 + ACP stdio/本地桥接后端 + CLI 守护进程 + 本地控制 API
+│   ├── dsh-plugin/      # DeepSeek Harness 桌面端 Cordis 同步插件（飞书会话与流式消息实时同步）
 │   └── desktop/         # Tauri 2 菜单栏/托盘桌面应用（.app / .dmg / .exe / .msi）
 ├── LICENSE              # MIT
 ├── README.md            # English

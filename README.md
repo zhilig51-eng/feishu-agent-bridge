@@ -27,7 +27,8 @@ feishu-agent-bridge/
 │   ├── feishu-core/     # Pure TS core (zero runtime/SDK dependencies)
 │   │                    # 5 Ports: RuntimeConfig, Transport, StateStore, WorkspaceFS, AgentBackend
 │   ├── mcp-server/      # Zero-dependency stdio MCP Server exposing 5 feishu_* tools
-│   ├── cli-daemon/      # Node/Bun adapter + ACP stdio backend + CLI daemon + local control API
+│   ├── cli-daemon/      # Node/Bun adapter + ACP stdio/socket backend + CLI daemon + local control API
+│   ├── dsh-plugin/      # DeepSeek Harness Desktop Cordis plugin for live session & message sync
 │   └── desktop/         # Tauri 2 menu-bar / system-tray desktop app (.app / .dmg / .exe)
 ├── LICENSE              # MIT
 └── README.md

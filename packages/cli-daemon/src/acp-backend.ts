@@ -11,8 +11,9 @@ import {
     stat,
     writeFile,
 } from 'node:fs/promises'
+import { createConnection, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
     type AgentBackend,
     type AgentModelCatalog,
@@ -24,6 +25,7 @@ import {
     type Logger,
     type SessionAccess,
 } from '@feishu-agent-bridge/core'
+import { readLiveDshDesktopDiscovery } from './dsh-plugin-installer'
 
 export type AcpPermissionPolicy = 'by-access' | 'auto-allow' | 'deny-all'
 
@@ -42,6 +44,8 @@ export interface AcpBackendOptions {
     permissionPolicy?: AcpPermissionPolicy
     /** RPC timeout in ms for initialize / session/new / set_model (default: 30000). */
     handshakeTimeoutMs?: number
+    /** Optional override for DeepSeek Harness home directory (defaults to $DSH_HOME or ~/.dsh). */
+    dshHome?: string
     /** Optional logger. */
     logger?: Logger
 }
@@ -365,6 +369,7 @@ export function parseConfigOptions(payload: any): ParsedConfigOptions {
 
 export class AcpBackend implements AgentBackend {
     private child: ChildProcessWithoutNullStreams | null = null
+    private socket: Socket | null = null
     private initPromise: Promise<void> | null = null
     private nextRpcId = 1
     private readonly pending = new Map<number, PendingRpc>()
@@ -435,11 +440,20 @@ export class AcpBackend implements AgentBackend {
             this.submitPrompt(sessionId, prompt, images)
     }
 
+    private isTransportAlive(): boolean {
+        if (this.socket && !this.socket.destroyed && this.socket.writable) {
+            return true
+        }
+        return Boolean(
+            this.child && !this.child.killed && this.child.exitCode === null,
+        )
+    }
+
     async ensureConnected(): Promise<void> {
         if (this.closed) {
             throw Error('AcpBackend has been closed.')
         }
-        if (this.child && !this.child.killed && this.child.exitCode === null) {
+        if (this.isTransportAlive()) {
             if (this.initPromise) return this.initPromise
         }
         this.initPromise = this.spawnAndInitialize()
@@ -451,10 +465,112 @@ export class AcpBackend implements AgentBackend {
         }
     }
 
+    private handleTransportDrop(reason: string): void {
+        const detail = this.stderrTail.slice(-3).join(' | ')
+        const err = Error(detail ? `${reason}: ${detail}` : reason)
+        for (const [id, rpc] of this.pending) {
+            this.pending.delete(id)
+            if (rpc.timer) clearTimeout(rpc.timer)
+            rpc.reject(err)
+        }
+        for (const sess of this.sessions.values()) {
+            if (sess.activeTurn && sess.activeTurn.state === 'pending') {
+                sess.activeTurn.state = 'failed'
+                sess.activeTurn.error = err.message
+                sess.status = 'error'
+            }
+        }
+    }
+
+    private async tryConnectDshDesktopBridge(rawBin: string): Promise<boolean> {
+        const base = basename(rawBin)
+        if (!/^dsh(?:\.(?:cmd|exe|bat))?$/i.test(base)) return false
+        const discovery = await readLiveDshDesktopDiscovery(
+            this.options.dshHome,
+        )
+        if (!discovery) return false
+
+        const sock = createConnection({
+            host: discovery.host,
+            port: discovery.port,
+        })
+        const connected = await new Promise<boolean>((resolveConn) => {
+            let settled = false
+            const done = (ok: boolean) => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                sock.off('connect', onConnect)
+                sock.off('error', onError)
+                resolveConn(ok)
+            }
+            const timer = setTimeout(() => done(false), 3000)
+            const onConnect = () => done(true)
+            const onError = () => done(false)
+            sock.once('connect', onConnect)
+            sock.once('error', onError)
+        })
+        if (!connected) {
+            try {
+                sock.destroy()
+            } catch {}
+            return false
+        }
+
+        this.socket = sock
+        this.stdoutBuffer = ''
+        this.stderrTail = []
+        sock.setEncoding('utf8')
+        sock.on('data', (chunk: string) => {
+            this.stdoutBuffer += chunk
+            let idx = this.stdoutBuffer.indexOf('\n')
+            while (idx !== -1) {
+                const line = this.stdoutBuffer.slice(0, idx).trim()
+                this.stdoutBuffer = this.stdoutBuffer.slice(idx + 1)
+                if (line) this.handleInboundLine(line)
+                idx = this.stdoutBuffer.indexOf('\n')
+            }
+        })
+        const onSocketDrop = (reason: string) => {
+            if (this.socket === sock) {
+                this.socket = null
+                this.initPromise = null
+            }
+            this.handleTransportDrop(reason)
+        }
+        sock.once('error', (err) => {
+            onSocketDrop(
+                `DeepSeek Harness Desktop bridge error: ${err.message}`,
+            )
+        })
+        sock.once('close', () => {
+            onSocketDrop('DeepSeek Harness Desktop bridge disconnected')
+        })
+
+        try {
+            await this.rpcRequest(
+                'bridge/auth',
+                { token: discovery.token },
+                5000,
+            )
+            this.options.logger?.info?.(
+                '[acp] connected to DeepSeek Harness Desktop live plugin',
+                { port: discovery.port },
+            )
+            return true
+        } catch {
+            if (this.socket === sock) {
+                this.socket = null
+            }
+            try {
+                sock.destroy()
+            } catch {}
+            return false
+        }
+    }
+
     private async spawnAndInitialize(): Promise<void> {
         const [rawBin, ...args] = this.options.command
-        const bin = await resolveAcpBinary(rawBin)
-        this.resolvedBin = bin
         try {
             const info = await stat(this.options.defaultCwd)
             if (!info.isDirectory()) {
@@ -474,127 +590,122 @@ export class AcpBackend implements AgentBackend {
             )
         }
 
-        const isWinCmd =
-            process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
-        const child = isWinCmd
-            ? spawn(
-                  process.env.ComSpec || 'cmd.exe',
-                  ['/d', '/c', bin, ...args],
-                  {
+        const connectedDesktop = await this.tryConnectDshDesktopBridge(rawBin)
+        if (!connectedDesktop) {
+            const bin = await resolveAcpBinary(rawBin)
+            this.resolvedBin = bin
+
+            const isWinCmd =
+                process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin)
+            const child = isWinCmd
+                ? spawn(
+                      process.env.ComSpec || 'cmd.exe',
+                      ['/d', '/c', bin, ...args],
+                      {
+                          cwd: this.options.defaultCwd,
+                          env: {
+                              ...process.env,
+                              ...(this.options.env || {}),
+                          },
+                          stdio: ['pipe', 'pipe', 'pipe'],
+                      },
+                  )
+                : spawn(bin, args, {
                       cwd: this.options.defaultCwd,
                       env: {
                           ...process.env,
                           ...(this.options.env || {}),
                       },
                       stdio: ['pipe', 'pipe', 'pipe'],
-                  },
-              )
-            : spawn(bin, args, {
-                  cwd: this.options.defaultCwd,
-                  env: {
-                      ...process.env,
-                      ...(this.options.env || {}),
-                  },
-                  stdio: ['pipe', 'pipe', 'pipe'],
-              })
-        this.child = child
-        this.stdoutBuffer = ''
-        this.stderrTail = []
+                  })
+            this.child = child
+            this.stdoutBuffer = ''
+            this.stderrTail = []
 
-        // Wait until the OS actually spawns the process (or reports ENOENT/EACCES)
-        // before attempting to write JSON-RPC frames to stdin.
-        await new Promise<void>((resolveSpawn, rejectSpawn) => {
-            let settled = false
-            const onSpawn = () => {
-                if (settled) return
-                settled = true
-                child.off('error', onError)
-                resolveSpawn()
-            }
-            const onError = (err: NodeJS.ErrnoException) => {
-                if (settled) return
-                settled = true
-                child.off('spawn', onSpawn)
+            // Wait until the OS actually spawns the process (or reports ENOENT/EACCES)
+            // before attempting to write JSON-RPC frames to stdin.
+            await new Promise<void>((resolveSpawn, rejectSpawn) => {
+                let settled = false
+                const onSpawn = () => {
+                    if (settled) return
+                    settled = true
+                    child.off('error', onError)
+                    resolveSpawn()
+                }
+                const onError = (err: NodeJS.ErrnoException) => {
+                    if (settled) return
+                    settled = true
+                    child.off('spawn', onSpawn)
+                    if (this.child === child) {
+                        this.child = null
+                        this.initPromise = null
+                    }
+                    if (err.code === 'ENOENT') {
+                        rejectSpawn(
+                            Error(
+                                `ACP command not found: "${bin}". Ensure "${bin}" is installed and on PATH.`,
+                            ),
+                        )
+                        return
+                    }
+                    rejectSpawn(
+                        Error(
+                            `Failed to spawn ACP command "${bin}": ${err.message}`,
+                        ),
+                    )
+                }
+                child.once('spawn', onSpawn)
+                child.once('error', onError)
+            })
+
+            child.stdin.on('error', (err) => {
+                this.options.logger?.debug?.('[acp stdin error]', {
+                    message: err.message,
+                })
+            })
+
+            child.stdout.setEncoding('utf8')
+            child.stdout.on('data', (chunk: string) => {
+                this.stdoutBuffer += chunk
+                let idx = this.stdoutBuffer.indexOf('\n')
+                while (idx !== -1) {
+                    const line = this.stdoutBuffer.slice(0, idx).trim()
+                    this.stdoutBuffer = this.stdoutBuffer.slice(idx + 1)
+                    if (line) this.handleInboundLine(line)
+                    idx = this.stdoutBuffer.indexOf('\n')
+                }
+            })
+
+            child.stderr.setEncoding('utf8')
+            child.stderr.on('data', (chunk: string) => {
+                for (const line of chunk.split(/\r?\n/)) {
+                    const trimmed = line.trim()
+                    if (!trimmed) continue
+                    this.stderrTail.push(trimmed)
+                    if (this.stderrTail.length > 20) this.stderrTail.shift()
+                    this.options.logger?.debug?.('[acp stderr]', {
+                        line: trimmed,
+                    })
+                }
+            })
+
+            const onExit = (reason: string) => {
                 if (this.child === child) {
                     this.child = null
                     this.initPromise = null
                 }
-                if (err.code === 'ENOENT') {
-                    rejectSpawn(
-                        Error(
-                            `ACP command not found: "${bin}". Ensure "${bin}" is installed and on PATH.`,
-                        ),
-                    )
-                    return
-                }
-                rejectSpawn(
-                    Error(
-                        `Failed to spawn ACP command "${bin}": ${err.message}`,
-                    ),
-                )
+                this.handleTransportDrop(reason)
             }
-            child.once('spawn', onSpawn)
-            child.once('error', onError)
-        })
 
-        child.stdin.on('error', (err) => {
-            this.options.logger?.debug?.('[acp stdin error]', {
-                message: err.message,
+            child.once('error', (err) => {
+                onExit(`ACP process error: ${err.message}`)
             })
-        })
-
-        child.stdout.setEncoding('utf8')
-        child.stdout.on('data', (chunk: string) => {
-            this.stdoutBuffer += chunk
-            let idx = this.stdoutBuffer.indexOf('\n')
-            while (idx !== -1) {
-                const line = this.stdoutBuffer.slice(0, idx).trim()
-                this.stdoutBuffer = this.stdoutBuffer.slice(idx + 1)
-                if (line) this.handleInboundLine(line)
-                idx = this.stdoutBuffer.indexOf('\n')
-            }
-        })
-
-        child.stderr.setEncoding('utf8')
-        child.stderr.on('data', (chunk: string) => {
-            for (const line of chunk.split(/\r?\n/)) {
-                const trimmed = line.trim()
-                if (!trimmed) continue
-                this.stderrTail.push(trimmed)
-                if (this.stderrTail.length > 20) this.stderrTail.shift()
-                this.options.logger?.debug?.('[acp stderr]', { line: trimmed })
-            }
-        })
-
-        const onExit = (reason: string) => {
-            if (this.child === child) {
-                this.child = null
-                this.initPromise = null
-            }
-            const detail = this.stderrTail.slice(-3).join(' | ')
-            const err = Error(detail ? `${reason}: ${detail}` : reason)
-            for (const [id, rpc] of this.pending) {
-                this.pending.delete(id)
-                if (rpc.timer) clearTimeout(rpc.timer)
-                rpc.reject(err)
-            }
-            for (const sess of this.sessions.values()) {
-                if (sess.activeTurn && sess.activeTurn.state === 'pending') {
-                    sess.activeTurn.state = 'failed'
-                    sess.activeTurn.error = err.message
-                    sess.status = 'error'
-                }
-            }
+            child.once('exit', (code, signal) => {
+                onExit(
+                    `ACP process exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`,
+                )
+            })
         }
-
-        child.once('error', (err) => {
-            onExit(`ACP process error: ${err.message}`)
-        })
-        child.once('exit', (code, signal) => {
-            onExit(
-                `ACP process exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`,
-            )
-        })
 
         const initRes = await this.rpcRequest(
             'initialize',
@@ -646,6 +757,10 @@ export class AcpBackend implements AgentBackend {
     }
 
     private writeJson(payload: object): void {
+        if (this.socket && !this.socket.destroyed && this.socket.writable) {
+            this.socket.write(JSON.stringify(payload) + '\n')
+            return
+        }
         if (!this.child || this.child.killed || !this.child.stdin.writable) {
             throw Error('ACP subprocess stdin is not writable')
         }
@@ -945,8 +1060,17 @@ export class AcpBackend implements AgentBackend {
 
     private syncSessionTitle(session: TrackedSession): Promise<void> {
         const title = (session.title || '').trim()
+        if (!title) return Promise.resolve()
+        if (this.agentName === 'deepseek-harness-desktop-acp') {
+            return this.rpcRequest(
+                'session/set_title',
+                { sessionId: session.id, title },
+                5000,
+            )
+                .then(() => {})
+                .catch(() => {})
+        }
         if (
-            !title ||
             !this.resolvedBin ||
             !this.agentName.toLowerCase().includes('opencode')
         ) {
@@ -1018,11 +1142,17 @@ export class AcpBackend implements AgentBackend {
             }
         }
         if (!id) {
+            const isDshDesktop =
+                this.agentName === 'deepseek-harness-desktop-acp'
             res = await this.rpcRequest(
                 'session/new',
                 {
                     cwd,
                     mcpServers: this.options.mcpServers || [],
+                    ...(isDshDesktop && args.title
+                        ? { title: args.title }
+                        : {}),
+                    ...(isDshDesktop ? { access: args.access } : {}),
                 },
                 this.options.handshakeTimeoutMs ?? 30000,
             )
@@ -1466,7 +1596,7 @@ export class AcpBackend implements AgentBackend {
         if (session.onOpenCodeService) {
             this.abortOpenCodeSession(sessionId)
         }
-        if (this.child && !this.child.killed) {
+        if (this.isTransportAlive()) {
             try {
                 this.rpcNotify('session/cancel', { sessionId })
             } catch {}
@@ -1521,12 +1651,19 @@ export class AcpBackend implements AgentBackend {
             }
         }
         const child = this.child
+        const sock = this.socket
         this.child = null
+        this.socket = null
         this.initPromise = null
         for (const [id, rpc] of this.pending) {
             this.pending.delete(id)
             if (rpc.timer) clearTimeout(rpc.timer)
             rpc.reject(Error('AcpBackend closed'))
+        }
+        if (sock && !sock.destroyed) {
+            try {
+                sock.destroy()
+            } catch {}
         }
         if (child && !child.killed && child.exitCode === null) {
             try {

@@ -35,6 +35,10 @@
         "@tauri-apps/cli": "^2.5.0",
       },
     },
+    "packages/dsh-plugin": {
+      "name": "@feishu-agent-bridge/dsh-plugin",
+      "version": "0.1.3",
+    },
     "packages/feishu-core": {
       "name": "@feishu-agent-bridge/core",
       "version": "0.1.3",
@@ -55,6 +59,8 @@
     "@feishu-agent-bridge/core": ["@feishu-agent-bridge/core@workspace:packages/feishu-core"],
 
     "@feishu-agent-bridge/desktop": ["@feishu-agent-bridge/desktop@workspace:packages/desktop"],
+
+    "@feishu-agent-bridge/dsh-plugin": ["@feishu-agent-bridge/dsh-plugin@workspace:packages/dsh-plugin"],
 
     "@feishu-agent-bridge/mcp-server": ["@feishu-agent-bridge/mcp-server@workspace:packages/mcp-server"],
 
