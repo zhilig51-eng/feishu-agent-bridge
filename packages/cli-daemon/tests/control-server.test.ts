@@ -43,6 +43,34 @@ describe('Desktop control server API', () => {
         const unauth = await fetch(`${srv.baseUrl}/api/state`)
         expect(unauth.status).toBe(401)
 
+        // CORS only allows explicit Tauri webview origins
+        const tauriCors = await fetch(`${srv.baseUrl}/api/state`, {
+            headers: {
+                Authorization: `Bearer ${srv.token}`,
+                Origin: 'tauri://localhost',
+            },
+        })
+        expect(tauriCors.headers.get('access-control-allow-origin')).toBe(
+            'tauri://localhost',
+        )
+        expect(tauriCors.headers.get('vary')).toBe('Origin')
+
+        for (const badOrigin of [
+            'https://evil.example',
+            'http://localhost:3000',
+            'http://127.0.0.1:8080',
+        ]) {
+            const rejected = await fetch(`${srv.baseUrl}/api/state`, {
+                headers: {
+                    Authorization: `Bearer ${srv.token}`,
+                    Origin: badOrigin,
+                },
+            })
+            expect(rejected.headers.get('access-control-allow-origin')).toBe(
+                null,
+            )
+        }
+
         const authHeaders = {
             Authorization: `Bearer ${srv.token}`,
             'Content-Type': 'application/json',

@@ -92,7 +92,7 @@ let conn: BridgeConnection | null = null
 let state: BridgeSnapshot | null = null
 let activeTab: TabId = 'overview'
 let loginMode: 'qr' | 'manual' = 'qr'
-let qrSession: { url: string; svg: string; expires: number } | null = null
+let qrSession: { url: string; qrDataUrl: string; expires: number } | null = null
 let qrPollTimer: ReturnType<typeof setTimeout> | null = null
 let autostartOn = false
 let mcpSnippetText = ''
@@ -508,7 +508,7 @@ function renderAccount(s: BridgeSnapshot): string {
         const qrBlock = qrSession
             ? `
                 <div class="qr-panel">
-                    <div class="qr-box">${qrSession.svg}</div>
+                    <div class="qr-box"><img class="qr-img" src="${esc(qrSession.qrDataUrl)}" alt="Feishu QR Code" /></div>
                     <div class="qr-info">
                         <div style="font-weight:600">用手机飞书扫一扫完成授权</div>
                         <div class="row-sub">自动创建机器人并配置长连接与卡片回调权限，无需手动配置后台。</div>
@@ -892,11 +892,15 @@ viewRoot.addEventListener('click', async (ev) => {
             stopQrPolling()
             const res = await api<{
                 url: string
-                svg: string
+                qrDataUrl: string
                 expires: number
                 interval: number
             }>('/api/login/qr/start', { method: 'POST', body: {} })
-            qrSession = { url: res.url, svg: res.svg, expires: res.expires }
+            qrSession = {
+                url: res.url,
+                qrDataUrl: res.qrDataUrl,
+                expires: res.expires,
+            }
             busyAction = false
             render()
             qrPollTimer = setTimeout(

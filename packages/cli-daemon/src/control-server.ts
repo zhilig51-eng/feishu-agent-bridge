@@ -443,16 +443,16 @@ export async function startControlServer(options: ControlServerOptions = {}) {
 
     function corsHeaders(req: Request): Record<string, string> {
         const origin = req.headers.get('origin') || ''
-        const allowed =
-            !origin ||
+        const allowedTauriOrigin =
             origin === 'tauri://localhost' ||
             origin === 'http://tauri.localhost' ||
-            origin === 'https://tauri.localhost' ||
-            /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(origin)
+            origin === 'https://tauri.localhost'
+        if (!allowedTauriOrigin) return {}
         return {
-            'Access-Control-Allow-Origin': allowed ? origin || '*' : 'null',
+            'Access-Control-Allow-Origin': origin,
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+            Vary: 'Origin',
         }
     }
 
@@ -607,10 +607,14 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                         errorCorrectionLevel: 'M',
                         margin: 2,
                     })
+                    const qrDataUrl =
+                        'data:image/svg+xml;base64,' +
+                        Buffer.from(svg, 'utf8').toString('base64')
                     pushLog('info', '已生成飞书扫码授权二维码')
                     return json(req, {
                         url: flow.url,
                         svg,
+                        qrDataUrl,
                         expires: flow.expires,
                         interval: flow.interval,
                     })
