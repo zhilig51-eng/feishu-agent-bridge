@@ -16,7 +16,7 @@ export const inject = {
 }
 
 export const DSH_BRIDGE_DISCOVERY_FILENAME = 'feishu-agent-bridge-acp.json'
-const PLUGIN_VERSION = '0.1.4'
+const PLUGIN_VERSION = '0.1.5'
 const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 export interface DshBridgeDiscovery {
