@@ -10,7 +10,7 @@
     },
     "packages/cli-daemon": {
       "name": "feishu-agent-bridge",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "bin": {
         "feishu-agent-bridge": "./src/cli.ts",
       },
@@ -24,7 +24,7 @@
     },
     "packages/desktop": {
       "name": "@feishu-agent-bridge/desktop",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "dependencies": {
         "@tauri-apps/api": "^2.5.0",
         "@tauri-apps/plugin-autostart": "^2.3.0",
@@ -37,11 +37,11 @@
     },
     "packages/feishu-core": {
       "name": "@feishu-agent-bridge/core",
-      "version": "0.1.2",
+      "version": "0.1.3",
     },
     "packages/mcp-server": {
       "name": "@feishu-agent-bridge/mcp-server",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "bin": {
         "feishu-agent-mcp": "./src/cli.ts",
       },
