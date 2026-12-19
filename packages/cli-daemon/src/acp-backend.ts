@@ -3,8 +3,15 @@ import {
     spawn,
     type ChildProcessWithoutNullStreams,
 } from 'node:child_process'
-import { access, constants, readdir, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import {
+    access,
+    constants,
+    readdir,
+    rm,
+    stat,
+    writeFile,
+} from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
     type AgentBackend,
@@ -51,10 +58,12 @@ interface TurnState {
     chunks: string[]
     error?: string
     cancelled?: boolean
+    runChild?: ChildProcessWithoutNullStreams
 }
 
 interface TrackedSession extends AgentSession {
     cwd: string
+    onOpenCodeService?: boolean
     activeTurn?: TurnState
     turns: Map<number, TurnState>
     nextTurn: number
@@ -777,6 +786,55 @@ export class AcpBackend implements AgentBackend {
         })
     }
 
+    private abortOpenCodeSession(sessionId: string): void {
+        if (
+            !this.resolvedBin ||
+            !this.agentName.toLowerCase().includes('opencode')
+        ) {
+            return
+        }
+        execFile(
+            this.resolvedBin,
+            ['api', 'session.abort', '--param', `sessionID=${sessionId}`],
+            {
+                env: {
+                    ...process.env,
+                    ...(this.options.env || {}),
+                },
+                timeout: 8000,
+            },
+            () => {},
+        )
+    }
+
+    private async checkOpenCodeServiceRunning(): Promise<boolean> {
+        if (
+            !this.resolvedBin ||
+            !this.agentName.toLowerCase().includes('opencode')
+        ) {
+            return false
+        }
+        return new Promise((resolveRunning) => {
+            execFile(
+                this.resolvedBin,
+                ['service', 'status'],
+                {
+                    env: {
+                        ...process.env,
+                        ...(this.options.env || {}),
+                    },
+                    timeout: 4000,
+                },
+                (err, stdout) => {
+                    resolveRunning(
+                        !err &&
+                            /^https?:\/\//.test(String(stdout || '').trim()),
+                    )
+                },
+            )
+        })
+    }
+
     private syncSessionTitle(session: TrackedSession): Promise<void> {
         const title = (session.title || '').trim()
         if (
@@ -874,6 +932,7 @@ export class AcpBackend implements AgentBackend {
             title: args.title,
             workspaceId: args.workspaceId,
             cwd,
+            onOpenCodeService: createdOnService,
             access: args.access,
             model:
                 args.model || advertised.defaultModel || this.defaultModelRef,
@@ -970,11 +1029,13 @@ export class AcpBackend implements AgentBackend {
 
         const advertised = parseConfigOptions(loadRes)
         this.applyParsedConfig(advertised)
+        const serviceRunning = await this.checkOpenCodeServiceRunning()
         const now = Date.now()
         const session: TrackedSession = {
             id: sessionId,
-            title: sessionId,
+            title: '',
             cwd: resolvedCwd,
+            onOpenCodeService: serviceRunning,
             access: 'build',
             model: advertised.defaultModel || this.defaultModelRef,
             thinking:
@@ -992,6 +1053,189 @@ export class AcpBackend implements AgentBackend {
         }
         this.sessions.set(sessionId, session)
         return session
+    }
+
+    private startOpenCodeServiceTurn(
+        session: TrackedSession,
+        turnState: TurnState,
+        prompt: string,
+        images: ChatImage[],
+    ): void {
+        const policy = this.options.permissionPolicy ?? 'by-access'
+        const readOnly = policy === 'deny-all' || session.access === 'read'
+        const autoApprove =
+            policy === 'auto-allow' ||
+            (policy === 'by-access' && session.access === 'build')
+
+        void (async () => {
+            const tempFiles: string[] = []
+            try {
+                const args = [
+                    'run',
+                    '--session',
+                    session.id,
+                    '--agent',
+                    readOnly ? 'plan' : 'build',
+                    '--format',
+                    'json',
+                ]
+                if (autoApprove) args.push('--auto')
+                if (session.model) {
+                    const variant =
+                        session.thinking &&
+                        session.thinking !== 'off' &&
+                        session.thinking !== 'default'
+                            ? `#${session.thinking}`
+                            : ''
+                    args.push('--model', `${session.model}${variant}`)
+                }
+                for (let i = 0; i < images.length; i++) {
+                    const img = images[i]
+                    const ext =
+                        img.mimeType === 'image/jpeg'
+                            ? 'jpg'
+                            : img.mimeType === 'image/webp'
+                              ? 'webp'
+                              : img.mimeType === 'image/gif'
+                                ? 'gif'
+                                : 'png'
+                    const filePath = join(
+                        tmpdir(),
+                        `fab-oc-${process.pid}-${Date.now()}-${i}.${ext}`,
+                    )
+                    await writeFile(filePath, Buffer.from(img.data, 'base64'), {
+                        mode: 0o600,
+                    })
+                    tempFiles.push(filePath)
+                    args.push('--file', filePath)
+                }
+
+                const child = spawn(this.resolvedBin, args, {
+                    cwd: session.cwd,
+                    env: {
+                        ...process.env,
+                        ...(this.options.env || {}),
+                    },
+                    stdio: ['pipe', 'pipe', 'pipe'],
+                })
+                turnState.runChild = child
+
+                let stdoutBuf = ''
+                let stderrText = ''
+                let lastError = ''
+                const textParts = new Map<string, string>()
+                let partSeq = 0
+
+                const syncChunks = () => {
+                    turnState.chunks = [
+                        [...textParts.values()]
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                            .join('\n\n'),
+                    ]
+                }
+
+                const processLine = (line: string) => {
+                    const trimmed = line.trim()
+                    if (!trimmed) return
+                    let evt: any
+                    try {
+                        evt = JSON.parse(trimmed)
+                    } catch {
+                        return
+                    }
+                    if (
+                        evt?.type === 'text' &&
+                        typeof evt?.part?.text === 'string'
+                    ) {
+                        const partId = String(evt.part.id || `p_${++partSeq}`)
+                        textParts.set(partId, evt.part.text)
+                        syncChunks()
+                        session.updatedAt = Date.now()
+                    } else if (evt?.type === 'error') {
+                        const msg =
+                            evt?.error?.message ||
+                            evt?.message ||
+                            JSON.stringify(evt?.error || evt)
+                        lastError = String(msg)
+                    } else if (
+                        evt?.type === 'step_finish' &&
+                        evt?.part?.tokens
+                    ) {
+                        const tok = evt.part.tokens
+                        const totalIn =
+                            Number(tok.input || 0) + Number(tok.output || 0)
+                        if (totalIn > 0) session.contextTokens = totalIn
+                    }
+                }
+
+                child.stdout.setEncoding('utf8')
+                child.stdout.on('data', (chunk: string) => {
+                    stdoutBuf += chunk
+                    let idx = stdoutBuf.indexOf('\n')
+                    while (idx !== -1) {
+                        processLine(stdoutBuf.slice(0, idx))
+                        stdoutBuf = stdoutBuf.slice(idx + 1)
+                        idx = stdoutBuf.indexOf('\n')
+                    }
+                })
+                child.stderr.setEncoding('utf8')
+                child.stderr.on('data', (chunk: string) => {
+                    stderrText += chunk
+                    if (stderrText.length > 2000) {
+                        stderrText = stderrText.slice(-2000)
+                    }
+                })
+
+                child.stdin.on('error', () => {})
+                child.stdin.end(
+                    prompt || (images.length ? '请查看所附图片。' : ''),
+                )
+
+                const exitCode = await new Promise<number | null>(
+                    (resolveExit, rejectExit) => {
+                        child.once('error', rejectExit)
+                        child.once('close', (code) => resolveExit(code))
+                    },
+                )
+                if (stdoutBuf.trim()) processLine(stdoutBuf)
+                turnState.runChild = undefined
+
+                if (turnState.cancelled) {
+                    turnState.state = 'failed'
+                    turnState.error = ''
+                } else if (lastError) {
+                    turnState.state = 'failed'
+                    turnState.error = lastError
+                } else if (exitCode && exitCode !== 0 && !turnState.chunks[0]) {
+                    turnState.state = 'failed'
+                    turnState.error =
+                        stderrText.trim() ||
+                        `OpenCode exited with code ${exitCode}`
+                } else {
+                    turnState.state = 'done'
+                }
+                session.status = 'idle'
+                session.updatedAt = Date.now()
+                if (session.title) {
+                    void this.syncSessionTitle(session)
+                }
+            } catch (err) {
+                turnState.runChild = undefined
+                turnState.state = 'failed'
+                turnState.error = turnState.cancelled
+                    ? ''
+                    : err instanceof Error
+                      ? err.message
+                      : String(err)
+                session.status = 'idle'
+                session.updatedAt = Date.now()
+            } finally {
+                for (const f of tempFiles) {
+                    await rm(f, { force: true }).catch(() => {})
+                }
+            }
+        })()
     }
 
     private async submitPrompt(
@@ -1017,6 +1261,13 @@ export class AcpBackend implements AgentBackend {
         session.activeTurn = turnState
         session.status = 'running'
         session.updatedAt = Date.now()
+
+        // When backed by OpenCode Desktop's shared background service, execute via
+        // `opencode run --session <id> --format json` so messages stream LIVE into OpenCode Desktop UI!
+        if (session.onOpenCodeService && this.resolvedBin) {
+            this.startOpenCodeServiceTurn(session, turnState, prompt, images)
+            return turnNumber
+        }
 
         const contentBlocks: object[] = []
         if (prompt) {
@@ -1091,9 +1342,17 @@ export class AcpBackend implements AgentBackend {
         if (!session) return
         if (session.activeTurn && session.activeTurn.state === 'pending') {
             session.activeTurn.cancelled = true
+            if (session.activeTurn.runChild) {
+                try {
+                    session.activeTurn.runChild.kill('SIGTERM')
+                } catch {}
+            }
         }
         session.status = 'stopping'
         session.updatedAt = Date.now()
+        if (session.onOpenCodeService) {
+            this.abortOpenCodeSession(sessionId)
+        }
         if (this.child && !this.child.killed) {
             try {
                 this.rpcNotify('session/cancel', { sessionId })
@@ -1141,6 +1400,13 @@ export class AcpBackend implements AgentBackend {
 
     async close(): Promise<void> {
         this.closed = true
+        for (const sess of this.sessions.values()) {
+            if (sess.activeTurn?.runChild) {
+                try {
+                    sess.activeTurn.runChild.kill('SIGTERM')
+                } catch {}
+            }
+        }
         const child = this.child
         this.child = null
         this.initPromise = null
