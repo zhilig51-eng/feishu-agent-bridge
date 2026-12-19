@@ -1,0 +1,13 @@
+{
+    "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxfmt/configuration_schema.json",
+    "tabWidth": 4,
+    "printWidth": 80,
+    "singleQuote": true,
+    "semi": false,
+    "trailingComma": "all",
+    "endOfLine": "lf",
+    "sortImports": false,
+    "sortTailwindcss": false,
+    "sortPackageJson": false,
+    "jsdoc": false
+}

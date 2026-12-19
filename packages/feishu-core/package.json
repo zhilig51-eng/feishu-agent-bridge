@@ -1,0 +1,14 @@
+{
+    "name": "@feishu-agent-bridge/core",
+    "version": "0.1.0",
+    "description": "Zero-dependency Feishu/Lark protocol, routing, Card 2.0 control plane, and agent tools core.",
+    "license": "MIT",
+    "type": "module",
+    "exports": {
+        ".": "./src/index.ts",
+        "./ports": "./src/ports.ts"
+    },
+    "files": [
+        "src"
+    ]
+}

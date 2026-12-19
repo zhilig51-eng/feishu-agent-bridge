@@ -1,0 +1,20 @@
+{
+    "name": "@feishu-agent-bridge/mcp-server",
+    "version": "0.1.0",
+    "description": "Zero-dependency stdio MCP server exposing Feishu/Lark messaging, history, and attachment tools.",
+    "license": "MIT",
+    "type": "module",
+    "bin": {
+        "feishu-agent-mcp": "./src/cli.ts"
+    },
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "dependencies": {
+        "@feishu-agent-bridge/core": "workspace:*",
+        "feishu-agent-bridge": "workspace:*"
+    },
+    "files": [
+        "src"
+    ]
+}

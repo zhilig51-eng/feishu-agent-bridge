@@ -1,0 +1,52 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "feishu-agent-bridge-monorepo",
+      "devDependencies": {
+        "@types/bun": "^1.5.0",
+      },
+    },
+    "packages/cli-daemon": {
+      "name": "feishu-agent-bridge",
+      "version": "0.1.0",
+      "bin": {
+        "feishu-agent-bridge": "./src/cli.ts",
+      },
+      "dependencies": {
+        "@feishu-agent-bridge/core": "workspace:*",
+      },
+    },
+    "packages/feishu-core": {
+      "name": "@feishu-agent-bridge/core",
+      "version": "0.1.0",
+    },
+    "packages/mcp-server": {
+      "name": "@feishu-agent-bridge/mcp-server",
+      "version": "0.1.0",
+      "bin": {
+        "feishu-agent-mcp": "./src/cli.ts",
+      },
+      "dependencies": {
+        "@feishu-agent-bridge/core": "workspace:*",
+        "feishu-agent-bridge": "workspace:*",
+      },
+    },
+  },
+  "packages": {
+    "@feishu-agent-bridge/core": ["@feishu-agent-bridge/core@workspace:packages/feishu-core"],
+
+    "@feishu-agent-bridge/mcp-server": ["@feishu-agent-bridge/mcp-server@workspace:packages/mcp-server"],
+
+    "@types/bun": ["@types/bun@1.5.0", "https://registry.npmmirror.com/@types/bun/-/bun-1.5.0.tgz", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+
+    "@types/node": ["@types/node@26.6.12", "https://registry.npmmirror.com/@types/node/-/node-26.6.12.tgz", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.5.0", "https://registry.npmmirror.com/bun-types/-/bun-types-1.5.0.tgz", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
+
+    "feishu-agent-bridge": ["feishu-agent-bridge@workspace:packages/cli-daemon"],
+
+    "undici-types": ["undici-types@8.9.0", "https://registry.npmmirror.com/undici-types/-/undici-types-8.9.0.tgz", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+  }
+}

@@ -1,0 +1,25 @@
+{
+    "name": "feishu-agent-bridge-monorepo",
+    "private": true,
+    "version": "0.1.0",
+    "license": "MIT",
+    "type": "module",
+    "workspaces": [
+        "packages/*"
+    ],
+    "engines": {
+        "bun": ">=1.4.4",
+        "node": ">=20.0.0"
+    },
+    "scripts": {
+        "format": "bun fmt --no-script packages/*/src/*.ts packages/*/tests/*.ts package.json packages/*/package.json",
+        "format:check": "bun fmt --no-script --check packages/*/src/*.ts packages/*/tests/*.ts package.json packages/*/package.json",
+        "check": "bun check --no-script",
+        "test": "bun test packages/feishu-core/tests/*.test.ts packages/cli-daemon/tests/*.test.ts packages/mcp-server/tests/*.test.ts",
+        "start": "bun run packages/cli-daemon/src/cli.ts",
+        "mcp": "bun run packages/mcp-server/src/cli.ts"
+    },
+    "devDependencies": {
+        "@types/bun": "^1.5.0"
+    }
+}

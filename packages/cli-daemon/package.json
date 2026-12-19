@@ -1,0 +1,19 @@
+{
+    "name": "feishu-agent-bridge",
+    "version": "0.1.0",
+    "description": "Feishu/Lark bridge and Card 2.0 control plane for ACP and CLI AI coding agents.",
+    "license": "MIT",
+    "type": "module",
+    "bin": {
+        "feishu-agent-bridge": "./src/cli.ts"
+    },
+    "exports": {
+        ".": "./src/index.ts"
+    },
+    "dependencies": {
+        "@feishu-agent-bridge/core": "workspace:*"
+    },
+    "files": [
+        "src"
+    ]
+}
