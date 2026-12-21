@@ -712,10 +712,10 @@ function renderAccount(s: BridgeSnapshot): string {
 function renderAddAgentModal(): string {
     if (!addAgentModalOpen) return ''
     return `
-        <div class="modal-backdrop" data-action="close-add-agent-modal">
+        <div class="modal-backdrop" data-backdrop="add-agent">
             <div class="modal modal-sm" role="dialog" aria-modal="true" aria-label="手动添加 ACP Agent">
-                <div class="modal-head">
-                    <h2 class="card-title">手动添加 ACP Agent</h2>
+                <div class="modal-header">
+                    <h2 class="modal-title">手动添加 ACP Agent</h2>
                     <button class="icon-btn" type="button" title="关闭" aria-label="关闭" data-action="close-add-agent-modal">✕</button>
                 </div>
                 <div class="modal-body-form">
@@ -933,6 +933,11 @@ function render(): void {
 }
 
 viewRoot.addEventListener('click', async (ev) => {
+    if ((ev.target as HTMLElement)?.dataset?.backdrop === 'add-agent') {
+        addAgentModalOpen = false
+        render()
+        return
+    }
     const target = (ev.target as HTMLElement).closest<HTMLElement>(
         '[data-action], [data-jump], [data-login-mode], [data-pick-agent]',
     )
@@ -970,6 +975,68 @@ viewRoot.addEventListener('click', async (ev) => {
     }
 
     if (!action) return
+
+    if (action === 'open-add-agent-modal') {
+        addAgentDraft = { name: '', command: '', hint: '' }
+        addAgentModalOpen = true
+        render()
+        const nameInput = document.getElementById(
+            'custom-agent-name',
+        ) as HTMLInputElement | null
+        nameInput?.focus()
+        return
+    }
+    if (action === 'close-add-agent-modal') {
+        addAgentModalOpen = false
+        render()
+        return
+    }
+    if (action === 'browse-agent-bin') {
+        const nameInput = document.getElementById(
+            'custom-agent-name',
+        ) as HTMLInputElement | null
+        const cmdInput = document.getElementById(
+            'custom-agent-cmd',
+        ) as HTMLInputElement | null
+        const hintInput = document.getElementById(
+            'custom-agent-hint',
+        ) as HTMLInputElement | null
+        addAgentDraft = {
+            name: nameInput?.value || '',
+            command: cmdInput?.value || '',
+            hint: hintInput?.value || '',
+        }
+        try {
+            const selected = await openDialog({
+                directory: false,
+                multiple: false,
+                title: '选择 ACP Agent 可执行程序',
+            })
+            if (typeof selected === 'string' && selected.trim()) {
+                const filePath = selected.trim()
+                const quoted = /\s/.test(filePath) ? `"${filePath}"` : filePath
+                const base =
+                    filePath
+                        .split(/[/\\]/)
+                        .pop()
+                        ?.replace(/\.[^.]+$/, '') || ''
+                const lower = base.toLowerCase()
+                let suffix = ''
+                if (lower === 'dsh') suffix = ' --profile acp'
+                else if (lower === 'opencode' || lower === 'opencode-cli')
+                    suffix = ' acp'
+                else if (lower === 'gemini') suffix = ' --experimental-acp'
+                addAgentDraft.command = `${quoted}${suffix}`
+                if (!addAgentDraft.name.trim() && base) {
+                    addAgentDraft.name = base
+                }
+                render()
+            }
+        } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err))
+        }
+        return
+    }
 
     try {
         if (action === 'add-ws') {
@@ -1129,62 +1196,6 @@ viewRoot.addEventListener('click', async (ev) => {
             if (idInput) idInput.value = ''
             if (nameInput) nameInput.value = ''
             showToast(`已添加 ${name || id}`)
-            return
-        } else if (action === 'open-add-agent-modal') {
-            addAgentDraft = { name: '', command: '', hint: '' }
-            addAgentModalOpen = true
-            render()
-            return
-        } else if (action === 'close-add-agent-modal') {
-            if (
-                target.classList.contains('modal-backdrop') &&
-                ev.target !== target
-            ) {
-                return
-            }
-            addAgentModalOpen = false
-            render()
-            return
-        } else if (action === 'browse-agent-bin') {
-            const nameInput = document.getElementById(
-                'custom-agent-name',
-            ) as HTMLInputElement | null
-            const cmdInput = document.getElementById(
-                'custom-agent-cmd',
-            ) as HTMLInputElement | null
-            const hintInput = document.getElementById(
-                'custom-agent-hint',
-            ) as HTMLInputElement | null
-            addAgentDraft = {
-                name: nameInput?.value || '',
-                command: cmdInput?.value || '',
-                hint: hintInput?.value || '',
-            }
-            const selected = await openDialog({
-                directory: false,
-                multiple: false,
-                title: '选择 ACP Agent 可执行程序',
-            })
-            if (typeof selected === 'string' && selected.trim()) {
-                const filePath = selected.trim()
-                const quoted = /\s/.test(filePath) ? `"${filePath}"` : filePath
-                const base =
-                    filePath
-                        .split(/[/\\]/)
-                        .pop()
-                        ?.replace(/\.[^.]+$/, '') || ''
-                const lower = base.toLowerCase()
-                let suffix = ''
-                if (lower === 'dsh') suffix = ' --profile acp'
-                else if (lower === 'opencode' || lower === 'opencode-cli')
-                    suffix = ' acp'
-                else if (lower === 'gemini') suffix = ' --experimental-acp'
-                addAgentDraft.command = `${quoted}${suffix}`
-                if (!addAgentDraft.name.trim() && base) {
-                    addAgentDraft.name = base
-                }
-                render()
-            }
             return
         } else if (action === 'submit-custom-agent') {
             const name = (
