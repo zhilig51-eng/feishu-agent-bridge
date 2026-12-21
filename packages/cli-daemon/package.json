@@ -1,6 +1,6 @@
 {
     "name": "feishu-agent-bridge",
-    "version": "0.1.6",
+    "version": "0.1.7",
     "description": "Feishu/Lark bridge and Card 2.0 control plane for ACP and CLI AI coding agents.",
     "license": "MIT",
     "type": "module",
