@@ -158,5 +158,43 @@ describe('Desktop control server API', () => {
             })
         ).json()
         expect(mcpRes.snippet.mcpServers.feishu.args).toContain(workspaceDir)
+
+        // Add & delete custom ACP agent preset
+        const addAgentRes = await (
+            await fetch(`${srv.baseUrl}/api/agents/custom`, {
+                method: 'POST',
+                headers: authHeaders,
+                body: JSON.stringify({
+                    name: 'My Custom Agent',
+                    command: `${process.execPath} run ${mockAgentPath}`,
+                    hint: 'Custom test agent',
+                    select: true,
+                }),
+            })
+        ).json()
+        expect(addAgentRes.ok).toBe(true)
+        expect(addAgentRes.agent.name).toBe('My Custom Agent')
+        const addedCard = addAgentRes.state.detectedAgents.find(
+            (a: any) => a.id === addAgentRes.agent.id,
+        )
+        expect(addedCard.custom).toBe(true)
+        expect(addedCard.installed).toBe(true)
+        expect(addAgentRes.state.config.acpCommand).toBe(
+            `${process.execPath} run ${mockAgentPath}`,
+        )
+
+        const delAgentRes = await (
+            await fetch(`${srv.baseUrl}/api/agents/custom/delete`, {
+                method: 'POST',
+                headers: authHeaders,
+                body: JSON.stringify({ id: addAgentRes.agent.id }),
+            })
+        ).json()
+        expect(delAgentRes.ok).toBe(true)
+        expect(
+            delAgentRes.state.detectedAgents.some(
+                (a: any) => a.id === addAgentRes.agent.id,
+            ),
+        ).toBe(false)
     })
 })

@@ -20,11 +20,20 @@ interface DetectedAgent {
     installed: boolean
     binaryPath?: string
     hint: string
+    custom?: boolean
+}
+
+interface CustomAgentPreset {
+    id: string
+    name: string
+    command: string
+    hint?: string
 }
 
 interface DesktopConfig {
     acpCommand: string
     workspaces: string[]
+    customAgents?: CustomAgentPreset[]
     brandName: string
     locale: 'zh-Hans' | 'en'
     permissionPolicy: 'by-access' | 'auto-allow' | 'deny-all'
@@ -117,6 +126,8 @@ let pickerQuery = ''
 let pickerDefaultAccess: 'read' | 'build' = 'read'
 let pickerPermissionError = false
 let pickerPartialError = false
+let addAgentModalOpen = false
+let addAgentDraft = { name: '', command: '', hint: '' }
 
 const viewRoot = document.getElementById('view-root')!
 const sidebarStatus = document.getElementById('sidebar-status')!
@@ -698,18 +709,66 @@ function renderAccount(s: BridgeSnapshot): string {
     `
 }
 
+function renderAddAgentModal(): string {
+    if (!addAgentModalOpen) return ''
+    return `
+        <div class="modal-backdrop" data-action="close-add-agent-modal">
+            <div class="modal modal-sm" role="dialog" aria-modal="true" aria-label="手动添加 ACP Agent">
+                <div class="modal-head">
+                    <h2 class="card-title">手动添加 ACP Agent</h2>
+                    <button class="icon-btn" type="button" title="关闭" aria-label="关闭" data-action="close-add-agent-modal">✕</button>
+                </div>
+                <div class="modal-body-form">
+                    <div class="field">
+                        <label for="custom-agent-name">Agent 名称</label>
+                        <input id="custom-agent-name" class="input" value="${esc(addAgentDraft.name)}" placeholder="例如：DeepSeek Harness (D盘) 或 Qwen Code" />
+                    </div>
+                    <div class="field">
+                        <label for="custom-agent-cmd">ACP 启动命令或程序路径</label>
+                        <div class="input-with-btn">
+                            <input id="custom-agent-cmd" class="input mono" value="${esc(addAgentDraft.command)}" placeholder="例如：&quot;D:\\Tools\\dsh.cmd&quot; --profile acp" />
+                            <button class="btn btn-sm" type="button" data-action="browse-agent-bin">浏览程序…</button>
+                        </div>
+                        <div class="row-sub">可直接点击「浏览程序…」选择 .exe / .cmd / 可执行文件，再补充启动参数（如 acp 或 --profile acp）。</div>
+                    </div>
+                    <div class="field">
+                        <label for="custom-agent-hint">备注说明（可选）</label>
+                        <input id="custom-agent-hint" class="input" value="${esc(addAgentDraft.hint)}" placeholder="例如：本地自定义安装的 ACP Agent" />
+                    </div>
+                </div>
+                <div class="modal-foot">
+                    <button class="btn" type="button" data-action="close-add-agent-modal">取消</button>
+                    <button class="btn btn-primary" type="button" data-action="submit-custom-agent" ${busyAction ? 'disabled' : ''}>添加并选用</button>
+                </div>
+            </div>
+        </div>
+    `
+}
+
 function renderAgent(s: BridgeSnapshot): string {
     const cards = s.detectedAgents
         .map((a) => {
             const selected = s.config.acpCommand.trim() === a.command
+            const badgeClass = a.installed ? 'tag-ok' : 'tag-muted'
+            const badgeText = a.installed
+                ? '已检测'
+                : a.custom
+                  ? '自定义'
+                  : '未安装'
+            const delBtn = a.custom
+                ? `<button class="icon-btn agent-del-btn" type="button" title="删除自定义 Agent" aria-label="删除自定义 Agent" data-action="delete-custom-agent" data-agent-id="${esc(a.id)}">${trashIconSvg}</button>`
+                : ''
             return `
-                <button class="agent-card ${selected ? 'selected' : ''}" data-pick-agent="${esc(a.command)}">
+                <div class="agent-card ${selected ? 'selected' : ''}" role="button" tabindex="0" data-pick-agent="${esc(a.command)}">
                     <div class="agent-card-top">
-                        <span style="font-weight:600">${esc(a.name)}</span>
-                        <span class="tag ${a.installed ? 'tag-ok' : 'tag-muted'}">${a.installed ? '已检测' : '未安装'}</span>
+                        <span class="agent-card-name">${esc(a.name)}</span>
+                        <div class="agent-card-badges">
+                            <span class="tag ${badgeClass}">${badgeText}</span>
+                            ${delBtn}
+                        </div>
                     </div>
                     <div class="row-sub">${esc(a.hint)}</div>
-                </button>
+                </div>
             `
         })
         .join('')
@@ -766,7 +825,10 @@ function renderAgent(s: BridgeSnapshot): string {
         </div>
 
         <section class="card">
-            <h2 class="card-title">选择 ACP Agent</h2>
+            <div class="card-head">
+                <h2 class="card-title">选择 ACP Agent</h2>
+                <button class="btn btn-sm" type="button" data-action="open-add-agent-modal">+ 手动添加</button>
+            </div>
             <div class="agent-grid">${cards}</div>
             ${dshSyncBanner}
             <div class="field">
@@ -820,6 +882,8 @@ function renderAgent(s: BridgeSnapshot): string {
             <div class="row-sub">粘贴到 Claude Code / Cursor / Codex 的 MCP 配置中，即可直接调用 5 个飞书工具。</div>
             <pre class="code-block">${esc(mcpSnippetText || '正在加载…')}</pre>
         </section>
+
+        ${renderAddAgentModal()}
     `
 }
 
@@ -890,7 +954,8 @@ viewRoot.addEventListener('click', async (ev) => {
     }
 
     const pickAgent = target.dataset.pickAgent
-    if (pickAgent) {
+    const action = target.dataset.action
+    if (pickAgent && !action) {
         const input = document.getElementById(
             'cfg-acp',
         ) as HTMLInputElement | null
@@ -904,7 +969,6 @@ viewRoot.addEventListener('click', async (ev) => {
         return
     }
 
-    const action = target.dataset.action
     if (!action) return
 
     try {
@@ -1066,6 +1130,111 @@ viewRoot.addEventListener('click', async (ev) => {
             if (nameInput) nameInput.value = ''
             showToast(`已添加 ${name || id}`)
             return
+        } else if (action === 'open-add-agent-modal') {
+            addAgentDraft = { name: '', command: '', hint: '' }
+            addAgentModalOpen = true
+            render()
+            return
+        } else if (action === 'close-add-agent-modal') {
+            if (
+                target.classList.contains('modal-backdrop') &&
+                ev.target !== target
+            ) {
+                return
+            }
+            addAgentModalOpen = false
+            render()
+            return
+        } else if (action === 'browse-agent-bin') {
+            const nameInput = document.getElementById(
+                'custom-agent-name',
+            ) as HTMLInputElement | null
+            const cmdInput = document.getElementById(
+                'custom-agent-cmd',
+            ) as HTMLInputElement | null
+            const hintInput = document.getElementById(
+                'custom-agent-hint',
+            ) as HTMLInputElement | null
+            addAgentDraft = {
+                name: nameInput?.value || '',
+                command: cmdInput?.value || '',
+                hint: hintInput?.value || '',
+            }
+            const selected = await openDialog({
+                directory: false,
+                multiple: false,
+                title: '选择 ACP Agent 可执行程序',
+            })
+            if (typeof selected === 'string' && selected.trim()) {
+                const filePath = selected.trim()
+                const quoted = /\s/.test(filePath) ? `"${filePath}"` : filePath
+                const base =
+                    filePath
+                        .split(/[/\\]/)
+                        .pop()
+                        ?.replace(/\.[^.]+$/, '') || ''
+                const lower = base.toLowerCase()
+                let suffix = ''
+                if (lower === 'dsh') suffix = ' --profile acp'
+                else if (lower === 'opencode' || lower === 'opencode-cli')
+                    suffix = ' acp'
+                else if (lower === 'gemini') suffix = ' --experimental-acp'
+                addAgentDraft.command = `${quoted}${suffix}`
+                if (!addAgentDraft.name.trim() && base) {
+                    addAgentDraft.name = base
+                }
+                render()
+            }
+            return
+        } else if (action === 'submit-custom-agent') {
+            const name = (
+                document.getElementById(
+                    'custom-agent-name',
+                ) as HTMLInputElement | null
+            )?.value.trim()
+            const command = (
+                document.getElementById(
+                    'custom-agent-cmd',
+                ) as HTMLInputElement | null
+            )?.value.trim()
+            const hint = (
+                document.getElementById(
+                    'custom-agent-hint',
+                ) as HTMLInputElement | null
+            )?.value.trim()
+            if (!name || !command) {
+                showToast('请填写 Agent 名称和启动命令')
+                return
+            }
+            busyAction = true
+            render()
+            const res = await api<{ ok: boolean; state: BridgeSnapshot }>(
+                '/api/agents/custom',
+                {
+                    method: 'POST',
+                    body: { name, command, hint, select: true },
+                },
+            )
+            state = res.state
+            addAgentModalOpen = false
+            busyAction = false
+            render()
+            showToast(`已添加并选用 ${name}`)
+            return
+        } else if (action === 'delete-custom-agent') {
+            const id = target.dataset.agentId || ''
+            if (!id) return
+            const res = await api<{ ok: boolean; state: BridgeSnapshot }>(
+                '/api/agents/custom/delete',
+                {
+                    method: 'POST',
+                    body: { id },
+                },
+            )
+            state = res.state
+            render()
+            showToast('已删除自定义 Agent')
+            return
         } else if (action === 'install-dsh-plugin') {
             busyAction = true
             render()
@@ -1204,6 +1373,12 @@ viewRoot.addEventListener('input', (ev) => {
             restored.focus()
             if (pos !== null) restored.setSelectionRange(pos, pos)
         }
+    } else if (el?.id === 'custom-agent-name') {
+        addAgentDraft.name = el.value
+    } else if (el?.id === 'custom-agent-cmd') {
+        addAgentDraft.command = el.value
+    } else if (el?.id === 'custom-agent-hint') {
+        addAgentDraft.hint = el.value
     }
 })
 
@@ -1223,7 +1398,8 @@ function connectEvents(): void {
     es.addEventListener('state', (ev) => {
         try {
             state = JSON.parse((ev as MessageEvent).data)
-            render()
+            if (addAgentModalOpen) updateSidebarStatus()
+            else render()
         } catch {}
     })
     es.addEventListener('log', (ev) => {

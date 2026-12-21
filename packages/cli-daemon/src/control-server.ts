@@ -55,11 +55,20 @@ export interface DetectedAgent {
     installed: boolean
     binaryPath?: string
     hint: string
+    custom?: boolean
+}
+
+export interface CustomAgentPreset {
+    id: string
+    name: string
+    command: string
+    hint?: string
 }
 
 export interface DesktopConfig {
     acpCommand: string
     workspaces: string[]
+    customAgents: CustomAgentPreset[]
     brandName: string
     locale: 'zh-Hans' | 'en'
     permissionPolicy: AcpPermissionPolicy
@@ -154,12 +163,46 @@ function defaultDesktopConfig(
     return {
         acpCommand: firstInstalled?.command || 'opencode acp',
         workspaces: fallbackWorkspace ? [resolve(fallbackWorkspace)] : [],
+        customAgents: [],
         brandName: 'Agent',
         locale: 'zh-Hans',
         permissionPolicy: 'by-access',
         allowAll: false,
         isolatedWorkspaces: false,
         autoStartDaemon: false,
+    }
+}
+
+async function resolveCustomAgentDetected(
+    item: CustomAgentPreset,
+): Promise<DetectedAgent> {
+    const tokens = parseCommandLine(item.command)
+    const rawBin = tokens[0] || ''
+    let binaryPath: string | null = null
+    if (rawBin) {
+        if (rawBin.includes('/') || rawBin.includes('\\')) {
+            try {
+                const info = await stat(rawBin)
+                if (info.isFile()) binaryPath = rawBin
+            } catch {}
+        } else {
+            const extra =
+                rawBin === 'opencode'
+                    ? await findLatestOpenCodeAppCli()
+                    : rawBin === 'dsh'
+                      ? await findDeepSeekHarnessCliCandidates()
+                      : []
+            binaryPath = await findExecutable(rawBin, extra)
+        }
+    }
+    return {
+        id: item.id,
+        name: item.name,
+        command: item.command,
+        installed: Boolean(binaryPath),
+        ...(binaryPath ? { binaryPath } : {}),
+        hint: (item.hint || '').trim() || item.command,
+        custom: true,
     }
 }
 
@@ -189,6 +232,30 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                               (w: unknown): w is string =>
                                   typeof w === 'string' && w.trim().length > 0,
                           ),
+                      }
+                    : {}),
+                ...(Array.isArray(parsed.customAgents)
+                    ? {
+                          customAgents: parsed.customAgents
+                              .filter(
+                                  (a: unknown): a is CustomAgentPreset =>
+                                      Boolean(a) &&
+                                      typeof a === 'object' &&
+                                      typeof (a as any).id === 'string' &&
+                                      typeof (a as any).name === 'string' &&
+                                      typeof (a as any).command === 'string' &&
+                                      (a as any).name.trim().length > 0 &&
+                                      (a as any).command.trim().length > 0,
+                              )
+                              .map((a: CustomAgentPreset) => ({
+                                  id: a.id.trim(),
+                                  name: a.name.trim().slice(0, 60),
+                                  command: a.command.trim(),
+                                  ...(typeof a.hint === 'string' &&
+                                  a.hint.trim()
+                                      ? { hint: a.hint.trim().slice(0, 120) }
+                                      : {}),
+                              })),
                       }
                     : {}),
                 ...(typeof parsed.brandName === 'string' &&
@@ -302,7 +369,14 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 [],
             )
         }
-        const dshDesktopPlugin = await getDshDesktopPluginStatus()
+        const [dshDesktopPlugin, resolvedCustom] = await Promise.all([
+            getDshDesktopPluginStatus(),
+            Promise.all(
+                (config.customAgents || []).map((c) =>
+                    resolveCustomAgentDetected(c),
+                ),
+            ),
+        ])
         return {
             account: account
                 ? {
@@ -320,7 +394,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 error: daemonError || null,
             },
             config,
-            detectedAgents,
+            detectedAgents: [...detectedAgents, ...resolvedCustom],
             dshDesktopPlugin,
             policy: {
                 groups: policy.groups || [],
@@ -522,7 +596,85 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 ) {
                     detectedAgents = await detectLocalAgents()
                     await notifyState()
-                    return json(req, { detectedAgents })
+                    const snap = await getSnapshot()
+                    return json(req, { detectedAgents: snap.detectedAgents })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/agents/custom'
+                ) {
+                    const body = (await req.json()) as {
+                        id?: string
+                        name?: string
+                        command?: string
+                        hint?: string
+                        select?: boolean
+                    }
+                    const name = String(body.name || '')
+                        .trim()
+                        .slice(0, 60)
+                    const command = String(body.command || '').trim()
+                    const hint = String(body.hint || '')
+                        .trim()
+                        .slice(0, 120)
+                    if (!name) {
+                        return json(req, { error: '请填写 Agent 名称' }, 400)
+                    }
+                    if (!command) {
+                        return json(
+                            req,
+                            { error: '请填写 ACP 启动命令或选择可执行文件' },
+                            400,
+                        )
+                    }
+                    const id =
+                        typeof body.id === 'string' && body.id.trim()
+                            ? body.id.trim()
+                            : `custom_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
+                    const entry: CustomAgentPreset = {
+                        id,
+                        name,
+                        command,
+                        ...(hint ? { hint } : {}),
+                    }
+                    const prev = config.customAgents || []
+                    const idx = prev.findIndex((a) => a.id === id)
+                    config.customAgents =
+                        idx >= 0
+                            ? prev.map((a, i) => (i === idx ? entry : a))
+                            : [...prev, entry]
+                    if (body.select !== false) {
+                        config.acpCommand = command
+                    }
+                    await saveConfig()
+                    pushLog('info', `已添加自定义 Agent：${name} (${command})`)
+                    await notifyState()
+                    return json(req, {
+                        ok: true,
+                        agent: entry,
+                        state: await getSnapshot(),
+                    })
+                }
+
+                if (
+                    req.method === 'POST' &&
+                    url.pathname === '/api/agents/custom/delete'
+                ) {
+                    const body = (await req.json()) as { id?: string }
+                    const id = String(body.id || '').trim()
+                    if (!id) {
+                        return json(req, { error: '缺少 Agent ID' }, 400)
+                    }
+                    const before = config.customAgents || []
+                    const removed = before.find((a) => a.id === id)
+                    config.customAgents = before.filter((a) => a.id !== id)
+                    await saveConfig()
+                    if (removed) {
+                        pushLog('info', `已移除自定义 Agent：${removed.name}`)
+                    }
+                    await notifyState()
+                    return json(req, { ok: true, state: await getSnapshot() })
                 }
 
                 if (req.method === 'POST' && url.pathname === '/api/config') {
