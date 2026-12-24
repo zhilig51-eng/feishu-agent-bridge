@@ -17,6 +17,7 @@ import {
 } from '@feishu-agent-bridge/core'
 import { AcpBackend, type AcpPermissionPolicy } from './acp-backend'
 import { createNodeRuntime, defaultDataDir } from './node-adapter'
+import { PaseoBackend, isPaseoCommand } from './paseo-backend'
 import { renderTerminalQr } from './qr-terminal'
 
 export function parseCommandLine(raw: string): string[] {
@@ -159,10 +160,13 @@ Login options:
   --data-dir <dir>            Data directory (default: ~/.feishu-agent-bridge)
 
 Start options:
-  --acp "<command>"           ACP stdio agent command (or set ACP_COMMAND env var)
+  --acp "<command>"           ACP stdio agent command or Paseo command (or set ACP_COMMAND env var)
                               Examples:
-                                --acp "npx @zed-industries/claude-code-acp"
                                 --acp "opencode acp"
+                                --acp "dsh --profile acp"
+                                --acp "paseo"
+                                --acp "paseo --host localhost:6767"
+                                --acp "npx @zed-industries/claude-code-acp"
                                 --acp "gemini --experimental-acp"
   -w, --workspace <dir>       Expose a local project directory (repeatable; defaults to cwd)
   --isolated-workspaces       Create an isolated empty managed folder per Feishu chat/topic
@@ -339,7 +343,7 @@ async function cmdStart(
             ? permRaw
             : 'by-access'
 
-    let acp: AcpBackend | null = null
+    let backend: AcpBackend | PaseoBackend | null = null
     const runtime = createNodeRuntime({
         dataDir,
         workspaces: linkedWorkspaces,
@@ -357,14 +361,26 @@ async function cmdStart(
         },
     })
 
-    acp = new AcpBackend({
-        command: acpCmd,
-        resolveWorkspacePath: (id) => runtime.workspace.resolveWorkspaceDir(id),
-        defaultCwd: linkedWorkspaces[0],
-        permissionPolicy,
-        logger: runtime.deps.logger,
-    })
-    runtime.deps.agent = acp
+    const usePaseo = isPaseoCommand(acpCmd)
+    backend = usePaseo
+        ? new PaseoBackend({
+              command: acpCmd,
+              resolveWorkspacePath: (id) =>
+                  runtime.workspace.resolveWorkspaceDir(id),
+              defaultCwd: linkedWorkspaces[0],
+              dataDir,
+              permissionPolicy,
+              logger: runtime.deps.logger,
+          })
+        : new AcpBackend({
+              command: acpCmd,
+              resolveWorkspacePath: (id) =>
+                  runtime.workspace.resolveWorkspaceDir(id),
+              defaultCwd: linkedWorkspaces[0],
+              permissionPolicy,
+              logger: runtime.deps.logger,
+          })
+    runtime.deps.agent = backend
     configureRuntime(runtime.deps)
 
     const account = await getAccount()
@@ -372,7 +388,7 @@ async function cmdStart(
         console.error(
             'Error: No Feishu account linked. Run `feishu-agent-bridge login` first, or set FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_OWNER_OPEN_ID.',
         )
-        await acp.close()
+        await backend.close()
         return 1
     }
 
@@ -382,15 +398,21 @@ async function cmdStart(
     console.log(
         `  Region:     ${account.region || (account.lark ? 'lark' : 'feishu')}`,
     )
-    console.log(`  ACP Agent:  ${acpCmd.join(' ')}`)
+    console.log(
+        `  Agent:      ${acpCmd.join(' ')}${usePaseo ? ' (Paseo)' : ' (ACP)'}`,
+    )
     console.log(`  Workspaces: ${linkedWorkspaces.join(', ')}`)
     console.log(
         `  Whitelist:  ${allowAll ? 'disabled (--allow-all)' : 'owner-only by default'}`,
     )
     console.log(`  Permission: ${permissionPolicy}`)
 
-    await acp.ensureConnected()
-    console.log('ACP agent initialized. Connecting to Feishu WebSocket...')
+    await backend.ensureConnected()
+    console.log(
+        usePaseo
+            ? 'Paseo daemon connected. Connecting to Feishu WebSocket...'
+            : 'ACP agent initialized. Connecting to Feishu WebSocket...',
+    )
 
     let stopping = false
     const shutdown = async () => {
@@ -398,7 +420,7 @@ async function cmdStart(
         stopping = true
         console.log('\nShutting down feishu-agent-bridge...')
         background.stop()
-        await acp?.close()
+        await backend?.close()
     }
     process.once('SIGINT', () => {
         void shutdown().finally(() => process.exit(0))

@@ -353,6 +353,44 @@ export async function findDeepSeekHarnessCliCandidates(
     return candidates
 }
 
+export async function findPaseoCliCandidates(
+    options: PathEnvOptions = {},
+): Promise<string[]> {
+    const platform = options.platform ?? process.platform
+    const env = options.env ?? process.env
+    const home = options.home ?? homedir()
+    const candidates: string[] = []
+
+    if (platform === 'darwin') {
+        candidates.push(
+            '/Applications/Paseo.app/Contents/Resources/bin/paseo',
+            join(home, 'Applications/Paseo.app/Contents/Resources/bin/paseo'),
+        )
+    } else if (platform === 'win32') {
+        const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA')
+        const programFiles = getEnvCaseInsensitive(env, 'ProgramFiles')
+        const programFilesX86 = getEnvCaseInsensitive(env, 'ProgramFiles(x86)')
+        const roots = [
+            localAppData ? join(localAppData, 'Programs', 'Paseo') : '',
+            localAppData ? join(localAppData, 'Paseo') : '',
+            programFiles ? join(programFiles, 'Paseo') : '',
+            programFilesX86 ? join(programFilesX86, 'Paseo') : '',
+        ].filter(Boolean)
+        for (const root of roots) {
+            candidates.push(
+                join(root, 'resources', 'bin', 'paseo.cmd'),
+                join(root, 'resources', 'bin', 'paseo.exe'),
+            )
+        }
+    } else {
+        candidates.push(
+            '/opt/Paseo/resources/bin/paseo',
+            '/usr/local/bin/paseo',
+        )
+    }
+    return candidates
+}
+
 async function isRunnableFile(
     candidate: string,
     platform: NodeJS.Platform,

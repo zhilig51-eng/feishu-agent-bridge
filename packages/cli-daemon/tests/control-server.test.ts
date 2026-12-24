@@ -23,6 +23,7 @@ describe('Desktop control server API', () => {
         expect(agents.map((a) => a.id)).toEqual([
             'opencode',
             'deepseek-harness',
+            'paseo',
             'claude-code',
             'codex',
             'gemini-cli',

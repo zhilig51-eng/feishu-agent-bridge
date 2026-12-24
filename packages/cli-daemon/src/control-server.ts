@@ -29,6 +29,7 @@ import {
     whitelistEntries,
     type AccessPolicy,
     type Account,
+    type AgentBackend,
     type DiscoveredGroup,
     type FeishuRegion,
     type McpJsonRpcRequest,
@@ -40,6 +41,7 @@ import {
     findDeepSeekHarnessCliCandidates,
     findExecutable,
     findLatestOpenCodeAppCli,
+    findPaseoCliCandidates,
 } from './agent-discovery'
 import { parseCommandLine } from './cli'
 import {
@@ -47,6 +49,7 @@ import {
     installDshDesktopPlugin,
 } from './dsh-plugin-installer'
 import { createNodeRuntime, defaultDataDir } from './node-adapter'
+import { PaseoBackend, getPaseoStatus, isPaseoCommand } from './paseo-backend'
 
 export interface DetectedAgent {
     id: string
@@ -93,15 +96,18 @@ export interface ControlServerOptions {
 }
 
 export async function detectLocalAgents(): Promise<DetectedAgent[]> {
-    const [openCodeExtra, deepSeekExtra, dshPluginStatus] = await Promise.all([
-        findLatestOpenCodeAppCli(),
-        findDeepSeekHarnessCliCandidates(),
-        getDshDesktopPluginStatus(),
-    ])
-    const [opencode, deepseekHarness, claude, codex, gemini] =
+    const [openCodeExtra, deepSeekExtra, paseoExtra, dshPluginStatus] =
+        await Promise.all([
+            findLatestOpenCodeAppCli(),
+            findDeepSeekHarnessCliCandidates(),
+            findPaseoCliCandidates(),
+            getDshDesktopPluginStatus(),
+        ])
+    const [opencode, deepseekHarness, paseo, claude, codex, gemini] =
         await Promise.all([
             findExecutable('opencode', openCodeExtra),
             findExecutable('dsh', deepSeekExtra),
+            findExecutable('paseo', paseoExtra),
             findExecutable('claude'),
             findExecutable('codex'),
             findExecutable('gemini'),
@@ -127,6 +133,14 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
             installed: dshInstalled,
             ...(deepseekHarness ? { binaryPath: deepseekHarness } : {}),
             hint: '原生 ACP，支持 DeepSeek 多模型与思考强度切换',
+        },
+        {
+            id: 'paseo',
+            name: 'Paseo',
+            command: 'paseo',
+            installed: Boolean(paseo),
+            ...(paseo ? { binaryPath: paseo } : {}),
+            hint: '直连本机或远端 Paseo，多模型调度并实时同步桌面与手机端',
         },
         {
             id: 'claude-code',
@@ -191,7 +205,9 @@ async function resolveCustomAgentDetected(
                     ? await findLatestOpenCodeAppCli()
                     : rawBin === 'dsh'
                       ? await findDeepSeekHarnessCliCandidates()
-                      : []
+                      : rawBin === 'paseo'
+                        ? await findPaseoCliCandidates()
+                        : []
             binaryPath = await findExecutable(rawBin, extra)
         }
     }
@@ -323,10 +339,35 @@ export async function startControlServer(options: ControlServerOptions = {}) {
     let daemonStatus: DaemonStatus = 'stopped'
     let daemonStartedAt = 0
     let daemonError = ''
-    let activeAcp: AcpBackend | null = null
+    let activeBackend:
+        | (AgentBackend & {
+              ensureConnected(): Promise<void>
+              close(): Promise<void>
+          })
+        | null = null
     let activeQrFlow: Awaited<ReturnType<typeof begin>> | null = null
+    let paseoStatusCache: {
+        key: string
+        ts: number
+        value: Awaited<ReturnType<typeof getPaseoStatus>>
+    } | null = null
 
-    function buildRuntime(agent?: AcpBackend) {
+    async function readCachedPaseoStatus(cmdTokens: string[]) {
+        const probeTokens = isPaseoCommand(cmdTokens) ? cmdTokens : ['paseo']
+        const cacheKey = probeTokens.join('\0')
+        if (
+            paseoStatusCache &&
+            paseoStatusCache.key === cacheKey &&
+            Date.now() - paseoStatusCache.ts < 3000
+        ) {
+            return paseoStatusCache.value
+        }
+        const value = await getPaseoStatus(probeTokens)
+        paseoStatusCache = { key: cacheKey, ts: Date.now(), value }
+        return value
+    }
+
+    function buildRuntime(agent?: AgentBackend) {
         const linkedWorkspaces = config.workspaces.length
             ? config.workspaces
             : [homedir()]
@@ -369,14 +410,22 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 [],
             )
         }
-        const [dshDesktopPlugin, resolvedCustom] = await Promise.all([
-            getDshDesktopPluginStatus(),
-            Promise.all(
-                (config.customAgents || []).map((c) =>
-                    resolveCustomAgentDetected(c),
+        const cmdTokens = parseCommandLine(config.acpCommand)
+        const shouldProbePaseo =
+            isPaseoCommand(cmdTokens) ||
+            detectedAgents.some((a) => a.id === 'paseo' && a.installed)
+        const [dshDesktopPlugin, paseoStatus, resolvedCustom] =
+            await Promise.all([
+                getDshDesktopPluginStatus(),
+                shouldProbePaseo
+                    ? readCachedPaseoStatus(cmdTokens)
+                    : Promise.resolve(undefined),
+                Promise.all(
+                    (config.customAgents || []).map((c) =>
+                        resolveCustomAgentDetected(c),
+                    ),
                 ),
-            ),
-        ])
+            ])
         return {
             account: account
                 ? {
@@ -396,6 +445,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
             config,
             detectedAgents: [...detectedAgents, ...resolvedCustom],
             dshDesktopPlugin,
+            ...(paseoStatus ? { paseoStatus } : {}),
             policy: {
                 groups: policy.groups || [],
                 groupWide: policy.groupWide || [],
@@ -419,10 +469,10 @@ export async function startControlServer(options: ControlServerOptions = {}) {
 
     async function stopDaemon(): Promise<void> {
         background.stop()
-        if (activeAcp) {
-            const acp = activeAcp
-            activeAcp = null
-            await acp.close().catch(() => {})
+        if (activeBackend) {
+            const backend = activeBackend
+            activeBackend = null
+            await backend.close().catch(() => {})
         }
         if (daemonStatus !== 'stopped') {
             daemonStatus = 'stopped'
@@ -441,7 +491,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
         try {
             const acpCmd = parseCommandLine(config.acpCommand)
             if (!acpCmd.length) {
-                throw Error('请先选择或填写 ACP Agent 启动命令')
+                throw Error('请先选择或填写 Agent 启动命令')
             }
             const workspaces = config.workspaces.length
                 ? config.workspaces
@@ -459,23 +509,41 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                 throw Error('请先绑定飞书机器人账号')
             }
 
-            const acp = new AcpBackend({
-                command: acpCmd,
-                resolveWorkspacePath: (id) =>
-                    runtime.workspace.resolveWorkspaceDir(id),
-                defaultCwd: workspaces[0],
-                permissionPolicy: config.permissionPolicy,
-                logger: runtime.deps.logger,
-            })
-            activeAcp = acp
-            runtime.deps.agent = acp
+            const usePaseo = isPaseoCommand(acpCmd)
+            const backend = usePaseo
+                ? new PaseoBackend({
+                      command: acpCmd,
+                      resolveWorkspacePath: (id) =>
+                          runtime.workspace.resolveWorkspaceDir(id),
+                      defaultCwd: workspaces[0],
+                      dataDir,
+                      permissionPolicy: config.permissionPolicy,
+                      logger: runtime.deps.logger,
+                  })
+                : new AcpBackend({
+                      command: acpCmd,
+                      resolveWorkspacePath: (id) =>
+                          runtime.workspace.resolveWorkspaceDir(id),
+                      defaultCwd: workspaces[0],
+                      permissionPolicy: config.permissionPolicy,
+                      logger: runtime.deps.logger,
+                  })
+            activeBackend = backend
+            runtime.deps.agent = backend
             configureRuntime(runtime.deps)
 
-            pushLog('info', `正在启动 ACP Agent: ${acpCmd.join(' ')}`)
-            await acp.ensureConnected()
             pushLog(
                 'info',
-                `ACP Agent 已就绪，正在连接飞书长连接 (${account.app})`,
+                usePaseo
+                    ? `正在连接 Paseo: ${acpCmd.join(' ')}`
+                    : `正在启动 ACP Agent: ${acpCmd.join(' ')}`,
+            )
+            await backend.ensureConnected()
+            pushLog(
+                'info',
+                usePaseo
+                    ? `Paseo 已就绪，正在连接飞书长连接 (${account.app})`
+                    : `ACP Agent 已就绪，正在连接飞书长连接 (${account.app})`,
             )
 
             daemonStatus = 'running'
@@ -594,6 +662,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                     req.method === 'POST' &&
                     url.pathname === '/api/agents/rescan'
                 ) {
+                    paseoStatusCache = null
                     detectedAgents = await detectLocalAgents()
                     await notifyState()
                     const snap = await getSnapshot()
@@ -681,6 +750,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                     const body = (await req.json()) as Partial<DesktopConfig>
                     if (typeof body.acpCommand === 'string') {
                         config.acpCommand = body.acpCommand.trim()
+                        paseoStatusCache = null
                     }
                     if (Array.isArray(body.workspaces)) {
                         const normalized: string[] = []

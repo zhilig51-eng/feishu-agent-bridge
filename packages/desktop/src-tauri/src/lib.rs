@@ -64,6 +64,7 @@ fn enriched_path() -> String {
                 extras.push(format!("{}\\pnpm", local));
                 extras.push(format!("{}\\Volta\\bin", local));
                 extras.push(format!("{}\\Microsoft\\WinGet\\Links", local));
+                extras.push(format!("{}\\Programs\\Paseo\\resources\\bin", local));
             }
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -77,6 +78,7 @@ fn enriched_path() -> String {
         if let Ok(pf) = std::env::var("ProgramFiles") {
             if !pf.is_empty() {
                 extras.push(format!("{}\\nodejs", pf));
+                extras.push(format!("{}\\Paseo\\resources\\bin", pf));
             }
         }
         for dir in extras {
@@ -88,6 +90,7 @@ fn enriched_path() -> String {
         let mut extras = vec![
             "/opt/homebrew/bin".to_string(),
             "/usr/local/bin".to_string(),
+            "/Applications/Paseo.app/Contents/Resources/bin".to_string(),
         ];
         if !home.is_empty() {
             extras.push(format!("{}/.bun/bin", home));

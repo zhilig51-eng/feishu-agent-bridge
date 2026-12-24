@@ -77,6 +77,18 @@ interface DshDesktopPluginStatus {
     bridgePort?: number
 }
 
+interface PaseoDaemonStatus {
+    installed: boolean
+    binaryPath?: string
+    daemonRunning: boolean
+    daemonVersion?: string
+    serverId?: string
+    listen?: string
+    hostname?: string
+    availableProviders: string[]
+    error?: string
+}
+
 interface BridgeSnapshot {
     account: {
         app: string
@@ -93,6 +105,7 @@ interface BridgeSnapshot {
     config: DesktopConfig
     detectedAgents: DetectedAgent[]
     dshDesktopPlugin?: DshDesktopPluginStatus
+    paseoStatus?: PaseoDaemonStatus
     policy: {
         groups: string[]
         groupWide: string[]
@@ -818,6 +831,46 @@ function renderAgent(s: BridgeSnapshot): string {
               })()
             : ''
 
+    const isPaseoSelected =
+        /^(?:".*paseo[^"]*"|\S*paseo(?:\.(?:cmd|exe|bat))?)(?:\s|$)/i.test(
+            s.config.acpCommand.trim(),
+        )
+    const paseo = s.paseoStatus
+    const paseoBanner =
+        isPaseoSelected && paseo
+            ? (() => {
+                  let badge = `<span class="tag tag-muted">未安装</span>`
+                  let desc =
+                      '未检测到 Paseo CLI，请先安装 Paseo 桌面端或在终端安装 paseo。'
+                  if (paseo.daemonRunning) {
+                      badge = `<span class="tag tag-ok">Daemon 已连接</span>`
+                      const ver = paseo.daemonVersion
+                          ? `v${paseo.daemonVersion}`
+                          : ''
+                      const provText = paseo.availableProviders.length
+                          ? `可用 Provider：${paseo.availableProviders.join(' / ')}`
+                          : '暂未启用 Provider，请在 Paseo 设置中启用至少一个 Provider'
+                      desc = `${ver ? `Paseo ${ver} · ` : ''}${provText}。飞书会话将直接创建在 Paseo 对应工作区并实时同步；如需连远端主机可在下方命令添加 --host <地址>。`
+                  } else if (paseo.installed) {
+                      badge = `<span class="tag tag-warn">未运行</span>`
+                      desc =
+                          '已检测到 Paseo CLI，但本地 Daemon 尚未启动。请打开 Paseo 桌面端或执行 `paseo start` 后再启动桥接。'
+                  }
+                  return `
+                    <div class="dsh-sync-box">
+                        <div class="row-main">
+                            <div class="dsh-sync-title">
+                                <span>Paseo 连接状态</span>
+                                ${badge}
+                            </div>
+                            <div class="row-sub">${esc(desc)}</div>
+                        </div>
+                        <button class="btn btn-sm" data-action="rescan-agents" ${busyAction ? 'disabled' : ''}>刷新状态</button>
+                    </div>
+                  `
+              })()
+            : ''
+
     return `
         <div class="page-header">
             <h1 class="page-title">Agent 与 MCP</h1>
@@ -826,14 +879,15 @@ function renderAgent(s: BridgeSnapshot): string {
 
         <section class="card">
             <div class="card-head">
-                <h2 class="card-title">选择 ACP Agent</h2>
+                <h2 class="card-title">选择 Agent 渠道</h2>
                 <button class="btn btn-sm" type="button" data-action="open-add-agent-modal">+ 手动添加</button>
             </div>
             <div class="agent-grid">${cards}</div>
             ${dshSyncBanner}
+            ${paseoBanner}
             <div class="field">
-                <label for="cfg-acp">自定义 ACP 启动命令</label>
-                <input id="cfg-acp" class="input mono" value="${esc(s.config.acpCommand)}" placeholder="例如：opencode acp" />
+                <label for="cfg-acp">自定义启动命令（ACP / Paseo）</label>
+                <input id="cfg-acp" class="input mono" value="${esc(s.config.acpCommand)}" placeholder="例如：opencode acp 或 paseo --host 127.0.0.1:6767" />
             </div>
             <div class="field-grid">
                 <div class="field">
