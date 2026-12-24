@@ -140,7 +140,7 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
             command: 'paseo',
             installed: Boolean(paseo),
             ...(paseo ? { binaryPath: paseo } : {}),
-            hint: '直连本机或远端 Paseo，多模型调度并实时同步桌面与手机端',
+            hint: '直连 Paseo，多模型调度并实时同步桌面与手机端',
         },
         {
             id: 'claude-code',

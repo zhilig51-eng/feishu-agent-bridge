@@ -306,7 +306,7 @@ pre,
 
 .steps-strip {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
 }
 
@@ -470,7 +470,7 @@ pre,
 
 .agent-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
 }
 
@@ -487,7 +487,13 @@ pre,
     display: flex;
     flex-direction: column;
     gap: 4px;
+    min-width: 0;
     transition: border-color 120ms ease, background 120ms ease;
+}
+
+.agent-card .row-sub {
+    white-space: normal;
+    line-height: 1.4;
 }
 
 .agent-card:hover {
@@ -569,6 +575,11 @@ pre,
     background: var(--bg-subtle);
 }
 
+.dsh-sync-box .row-sub {
+    white-space: normal;
+    line-height: 1.45;
+}
+
 .dsh-sync-title {
     display: flex;
     align-items: center;
@@ -578,8 +589,8 @@ pre,
 }
 
 .tag-warn {
-    background: var(--warn-bg);
-    color: var(--warn);
+    background: var(--warning-bg);
+    color: var(--warning);
 }
 
 .field {
@@ -614,7 +625,7 @@ pre,
 
 .field-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
 }
 
