@@ -67,7 +67,14 @@ for (let i = 0; i < rawArgs.length; i++) {
     args.push(rawArgs[i])
 }
 
-appendFileSync(callsPath, JSON.stringify({ args, host, home, envSawAgentId: Boolean(process.env.PASEO_AGENT_ID) }) + '\\n')
+appendFileSync(callsPath, JSON.stringify({
+    args,
+    host,
+    home,
+    envSawAgentId: Boolean(process.env.PASEO_AGENT_ID),
+    envSawWorkspaceId: Boolean(process.env.PASEO_WORKSPACE_ID),
+    envSawAgentCwd: Boolean(process.env.PASEO_AGENT_CWD),
+}) + '\\n')
 const state = loadState()
 
 const cmd = args[0]
@@ -256,7 +263,12 @@ if (cmd === 'inspect') {
     const id = args[1]
     const agent = state.agents[id]
     if (!agent) {
-        console.error('Not found')
+        console.log(JSON.stringify({
+            error: {
+                code: 'AGENT_NOT_FOUND',
+                message: 'Agent not found: ' + id,
+            },
+        }))
         process.exit(1)
     }
     if (agent.status === 'running') {
@@ -579,15 +591,95 @@ describe('PaseoBackend', () => {
             expect(state.agents['paseo-agent-1'].permissionDecisions).toEqual([
                 { reqId: 'perm-1', decision: 'allow' },
             ])
-            expect(calls.every((c: any) => c.envSawAgentId === false)).toBe(
-                true,
-            )
+            expect(
+                calls.every(
+                    (c: any) =>
+                        c.envSawAgentId === false &&
+                        c.envSawWorkspaceId === false &&
+                        c.envSawAgentCwd === false,
+                ),
+            ).toBe(true)
             expect(calls.every((c: any) => c.host === '127.0.0.1:6767')).toBe(
                 true,
             )
         } finally {
             if (prevAgentEnv === undefined) delete process.env.PASEO_AGENT_ID
             else process.env.PASEO_AGENT_ID = prevAgentEnv
+        }
+    })
+
+    it('throws E_NOT_FOUND for stale cross-channel sessions and gracefully resolves/falls back stale models', async () => {
+        const dir = await mkdtemp(join(tmpdir(), 'feishu-paseo-stale-'))
+        tempDirs.push(dir)
+        const dataDir = join(dir, 'data')
+        const { binPath, statePath } = await createMockPaseoCli(dir)
+
+        const prevWs = process.env.PASEO_WORKSPACE_ID
+        const prevCwd = process.env.PASEO_AGENT_CWD
+        process.env.PASEO_WORKSPACE_ID = 'wks_parent_leak'
+        process.env.PASEO_AGENT_CWD = '/tmp/wrong'
+
+        try {
+            const backend = new PaseoBackend({
+                command: [binPath],
+                env: { MOCK_PASEO_STATE: statePath },
+                resolveWorkspacePath: () => dir,
+                defaultCwd: dir,
+                dataDir,
+                pollIntervalMs: 15,
+            })
+            await backend.ensureConnected()
+
+            // Stale DeepSeek Harness session ID must throw E_NOT_FOUND so feishu-core self-heals
+            let errMsg = ''
+            try {
+                await backend.sendMessage(
+                    'session-dbc637fd-1cc5-4e97-8b51-0c133dbd44a8',
+                    'hello',
+                )
+            } catch (err) {
+                errMsg = err instanceof Error ? err.message : String(err)
+            }
+            expect(errMsg).toContain('E_NOT_FOUND')
+
+            // Stale OpenCode bare model ID ('google-ai-plan/gemini-4-neon') should match opencode's model id
+            const s1 = await backend.createSession({
+                workspaceId: 'ws-1',
+                title: '跨渠道模型匹配 (飞书)',
+                access: 'build',
+                model: 'google-ai-plan/gemini-4-neon',
+                thinkingLevel: 'xhigh', // unsupported by opencode model (only low/high) -> omitted cleanly
+            })
+            const t1 = await backend.sendMessage(s1.id, 'ping matched')
+            const r1 = await waitForReply(backend, s1.id, t1)
+            expect(r1.state).toBe('done')
+
+            // Completely unknown provider/model from another channel should fall back to defaultModelRef
+            const s2 = await backend.createSession({
+                workspaceId: 'ws-1',
+                title: '未知模型回退 (飞书)',
+                access: 'build',
+                model: 'deepseek-legacy/v4-pro',
+            })
+            const t2 = await backend.sendMessage(s2.id, 'ping fallback')
+            const r2 = await waitForReply(backend, s2.id, t2)
+            expect(r2.state).toBe('done')
+
+            await backend.close()
+
+            const state = JSON.parse(await readFile(statePath, 'utf8'))
+            expect(state.agents['paseo-agent-1'].provider).toBe('opencode')
+            expect(state.agents['paseo-agent-1'].model).toBe(
+                'google-ai-plan/gemini-4-neon',
+            )
+            expect(state.agents['paseo-agent-1'].thinking).toBe('')
+            expect(state.agents['paseo-agent-2'].provider).toBe('antigravity')
+            expect(state.agents['paseo-agent-2'].model).toBe('gemini-4-neon')
+        } finally {
+            if (prevWs === undefined) delete process.env.PASEO_WORKSPACE_ID
+            else process.env.PASEO_WORKSPACE_ID = prevWs
+            if (prevCwd === undefined) delete process.env.PASEO_AGENT_CWD
+            else process.env.PASEO_AGENT_CWD = prevCwd
         }
     })
 })

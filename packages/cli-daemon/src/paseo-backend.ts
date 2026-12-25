@@ -230,10 +230,13 @@ function sanitizeEnvForPaseo(
         process.env,
         extraEnv,
     )
-    // Never inherit PASEO_AGENT_ID from a parent shell/agent; bridge sessions
-    // should always appear as top-level user-visible agents in Paseo.
+    // Never inherit caller-agent / workspace scoping from a parent shell;
+    // bridge sessions should always launch in the explicit --cwd workspace
+    // as top-level user-visible agents in Paseo.
     delete merged.PASEO_AGENT_ID
     delete merged.PASEO_CALLER_AGENT_ID
+    delete merged.PASEO_AGENT_CWD
+    delete merged.PASEO_WORKSPACE_ID
     return merged
 }
 
@@ -309,11 +312,35 @@ function execPaseoProcess(
     })
 }
 
+function isNotFoundErrorMessage(raw: string): boolean {
+    return /AGENT_NOT_FOUND|agent not found|unknown agent|not found/i.test(raw)
+}
+
+function normalizePaseoCliError(raw: string, sessionId?: string): Error {
+    let code = ''
+    let message = raw.trim()
+    try {
+        const parsed = parseJsonFromOutput<Record<string, any>>(raw)
+        if (parsed?.error && typeof parsed.error === 'object') {
+            code = String(parsed.error.code || '').trim()
+            message = String(parsed.error.message || message).trim()
+        }
+    } catch {}
+    const combined = code ? `${code}: ${message}` : message
+    if (isNotFoundErrorMessage(combined)) {
+        return Error(
+            `E_NOT_FOUND: ${combined}${sessionId ? ` (${sessionId})` : ''}`,
+        )
+    }
+    return Error(combined || 'Paseo CLI error')
+}
+
 function parseJsonFromOutput<T>(raw: string): T {
     const trimmed = raw.trim()
     if (!trimmed) throw Error('Empty JSON output from paseo CLI')
+    let parsed: any
     try {
-        return JSON.parse(trimmed) as T
+        parsed = JSON.parse(trimmed)
     } catch {
         // Some CLI invocations may print a warning line before the JSON payload.
         const startObj = trimmed.indexOf('{')
@@ -323,12 +350,23 @@ function parseJsonFromOutput<T>(raw: string): T {
                 ? Math.min(startObj, startArr)
                 : Math.max(startObj, startArr)
         if (idx >= 0) {
-            return JSON.parse(trimmed.slice(idx)) as T
+            parsed = JSON.parse(trimmed.slice(idx))
+        } else {
+            throw Error(
+                `Invalid JSON output from paseo CLI: ${trimmed.slice(0, 160)}`,
+            )
         }
-        throw Error(
-            `Invalid JSON output from paseo CLI: ${trimmed.slice(0, 160)}`,
-        )
     }
+    if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.error &&
+        typeof parsed.error === 'object'
+    ) {
+        throw normalizePaseoCliError(JSON.stringify(parsed))
+    }
+    return parsed as T
 }
 
 export function extractAgentIdFromRunOutput(payload: unknown): string {
@@ -581,15 +619,21 @@ export class PaseoBackend implements AgentBackend {
                 )
             }
         }
-        const { stdout } = await execPaseoProcess(
-            this.resolvedBin,
-            [...this.baseArgs(), ...subArgs],
-            {
-                env: this.options.env,
-                timeoutMs,
-            },
-        )
-        return parseJsonFromOutput<T>(stdout)
+        try {
+            const { stdout } = await execPaseoProcess(
+                this.resolvedBin,
+                [...this.baseArgs(), ...subArgs],
+                {
+                    env: this.options.env,
+                    timeoutMs,
+                },
+            )
+            return parseJsonFromOutput<T>(stdout)
+        } catch (err) {
+            const raw = err instanceof Error ? err.message : String(err)
+            if (raw.includes('E_NOT_FOUND')) throw err
+            throw normalizePaseoCliError(raw)
+        }
     }
 
     private async loadPersistedSessions(): Promise<void> {
@@ -1116,25 +1160,135 @@ export class PaseoBackend implements AgentBackend {
         return this.dispatchPrompt(sessionId, prompt, images)
     }
 
-    private ensureTrackedSession(sessionId: string): TrackedSession {
+    private resolveProviderAndModel(requestedRef?: string): {
+        provider?: string
+        model?: string
+        matchedInfo?: AgentModelInfo
+    } {
+        const raw = String(requestedRef || '').trim()
+        const isAvailableProvider = (name: string): boolean => {
+            const row = this.providers.get(name)
+            return (
+                Boolean(row) &&
+                String(row!.status || '').toLowerCase() === 'available' &&
+                String(row!.enabled || '').toLowerCase() !== 'disabled'
+            )
+        }
+
+        const resolveFromRef = (
+            ref: string,
+        ): {
+            provider?: string
+            model?: string
+            matchedInfo?: AgentModelInfo
+        } | null => {
+            if (!ref) return null
+            const exact = this.cachedModels.find((m) => m.ref === ref)
+            if (exact) {
+                const split = splitProviderModelRef(exact.ref)
+                return {
+                    provider: split?.provider,
+                    model: split?.model,
+                    matchedInfo: exact,
+                }
+            }
+            const byId = this.cachedModels.find((m) => m.id === ref)
+            if (byId) {
+                const split = splitProviderModelRef(byId.ref)
+                return {
+                    provider: split?.provider,
+                    model: split?.model,
+                    matchedInfo: byId,
+                }
+            }
+            const split = splitProviderModelRef(ref)
+            if (split?.provider && isAvailableProvider(split.provider)) {
+                return {
+                    provider: split.provider,
+                    model: split.model,
+                }
+            }
+            return null
+        }
+
+        if (raw) {
+            const hit = resolveFromRef(raw)
+            if (hit) return hit
+            this.options.logger?.warn?.('paseo.stale_model_fallback', {
+                requested: raw,
+                fallback: this.defaultModelRef,
+            })
+        }
+
+        if (this.defaultModelRef) {
+            const defHit = resolveFromRef(this.defaultModelRef)
+            if (defHit) return defHit
+            const split = splitProviderModelRef(this.defaultModelRef)
+            if (split) return split
+        }
+
+        return {
+            ...(this.parsedCmd.defaultProvider
+                ? { provider: this.parsedCmd.defaultProvider }
+                : {}),
+            ...(this.parsedCmd.defaultModel
+                ? { model: this.parsedCmd.defaultModel }
+                : {}),
+        }
+    }
+
+    private async ensureTrackedSession(
+        sessionId: string,
+    ): Promise<TrackedSession> {
         let tracked = this.sessions.get(sessionId)
-        if (!tracked) {
-            const directId = sessionId.startsWith('paseo-pending-')
-                ? undefined
-                : sessionId
+        if (tracked) return tracked
+
+        if (sessionId.startsWith('paseo-pending-')) {
+            throw Error(`E_NOT_FOUND: unknown Paseo session ${sessionId}`)
+        }
+
+        // Unrecognized sessionId (e.g. persisted from OpenCode / DeepSeek Harness
+        // before switching channels). Verify against Paseo before trying to send;
+        // throwing E_NOT_FOUND allows feishu-core to transparently self-heal with a
+        // fresh Paseo session.
+        try {
+            const info = await this.runJson<PaseoInspectPayload>(
+                ['inspect', sessionId, '--json'],
+                10_000,
+            )
+            const id = String(info.Id ?? info.id ?? sessionId).trim()
+            if (!id || info.Archived) {
+                throw Error(`E_NOT_FOUND: unknown Paseo session ${sessionId}`)
+            }
+            const provider = info.Provider ?? info.provider ?? ''
+            const model = info.Model ?? info.model ?? ''
             tracked = {
                 id: sessionId,
-                paseoAgentId: directId,
-                cwd: this.options.defaultCwd,
+                paseoAgentId: id,
+                title: info.Name ?? info.name,
+                cwd: info.Cwd || this.options.defaultCwd,
                 access: 'build',
-                model: this.defaultModelRef || undefined,
+                model:
+                    provider && model
+                        ? `${provider}/${model}`
+                        : model ||
+                          provider ||
+                          this.defaultModelRef ||
+                          undefined,
+                thinking: (info.Thinking ?? info.thinking) || undefined,
                 status: 'idle',
                 turns: new Map(),
                 nextTurn: 1,
             }
             this.sessions.set(sessionId, tracked)
+            return tracked
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            if (msg.includes('E_NOT_FOUND') || isNotFoundErrorMessage(msg)) {
+                throw Error(`E_NOT_FOUND: unknown Paseo session ${sessionId}`)
+            }
+            throw err
         }
-        return tracked
     }
 
     private async dispatchPrompt(
@@ -1143,7 +1297,7 @@ export class PaseoBackend implements AgentBackend {
         images: ChatImage[],
     ): Promise<number> {
         await this.ensureConnected()
-        const tracked = this.ensureTrackedSession(sessionId)
+        const tracked = await this.ensureTrackedSession(sessionId)
         if (tracked.activeTurn && tracked.activeTurn.state === 'pending') {
             throw Error('E_BUSY: Paseo session already has a turn in progress')
         }
@@ -1176,11 +1330,9 @@ export class PaseoBackend implements AgentBackend {
             let baselineCount = 0
 
             if (!paseoAgentId) {
-                const modelRef = tracked.model || this.defaultModelRef
-                const split = splitProviderModelRef(modelRef)
-                const providerName =
-                    split?.provider || this.parsedCmd.defaultProvider || ''
-                const modelName = split?.model || this.parsedCmd.defaultModel
+                const resolved = this.resolveProviderAndModel(tracked.model)
+                const providerName = resolved.provider || ''
+                const modelName = resolved.model
                 const providerInfo = providerName
                     ? this.providers.get(providerName)
                     : undefined
@@ -1190,14 +1342,21 @@ export class PaseoBackend implements AgentBackend {
                     this.permissionPolicy,
                     this.parsedCmd.defaultMode,
                 )
+                const supportedThinking = resolved.matchedInfo?.thinkingLevels
+                const effectiveThinking =
+                    tracked.thinking &&
+                    (!supportedThinking?.length ||
+                        supportedThinking.includes(tracked.thinking))
+                        ? tracked.thinking
+                        : undefined
 
                 const runArgs = ['run', '--no-wait', '--json']
                 if (tracked.title) runArgs.push('--title', tracked.title)
                 if (tracked.cwd) runArgs.push('--cwd', tracked.cwd)
                 if (providerName) runArgs.push('--provider', providerName)
                 if (modelName) runArgs.push('--model', modelName)
-                if (tracked.thinking) {
-                    runArgs.push('--thinking', tracked.thinking)
+                if (effectiveThinking) {
+                    runArgs.push('--thinking', effectiveThinking)
                 }
                 if (mode) runArgs.push('--mode', mode)
                 runArgs.push('--label', 'source=feishu-agent-bridge')
@@ -1256,7 +1415,25 @@ export class PaseoBackend implements AgentBackend {
                 }
                 sendArgs.push(paseoAgentId)
 
-                await this.runJson<unknown>(sendArgs, 60_000)
+                try {
+                    await this.runJson<unknown>(sendArgs, 60_000)
+                } catch (sendErr) {
+                    const sendMsg =
+                        sendErr instanceof Error
+                            ? sendErr.message
+                            : String(sendErr)
+                    if (
+                        sendMsg.includes('E_NOT_FOUND') ||
+                        isNotFoundErrorMessage(sendMsg)
+                    ) {
+                        this.sessions.delete(sessionId)
+                        await this.persistSessions()
+                        throw Error(
+                            `E_NOT_FOUND: Paseo agent ${paseoAgentId} no longer exists`,
+                        )
+                    }
+                    throw sendErr
+                }
             }
 
             void this.watchTurn(tracked, paseoAgentId, turnState, baselineCount)
@@ -1454,7 +1631,7 @@ export class PaseoBackend implements AgentBackend {
             return {
                 state: 'failed',
                 text: '',
-                error: `Unknown session ${sessionId}`,
+                error: `E_NOT_FOUND: unknown Paseo session ${sessionId}`,
             }
         }
         const t = tracked.turns.get(turn)
@@ -1462,7 +1639,7 @@ export class PaseoBackend implements AgentBackend {
             return {
                 state: 'failed',
                 text: '',
-                error: `Unknown turn ${turn} for session ${sessionId}`,
+                error: `E_NOT_FOUND: unknown turn ${turn} for Paseo session ${sessionId}`,
             }
         }
         return {
