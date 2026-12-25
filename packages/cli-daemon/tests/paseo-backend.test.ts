@@ -164,9 +164,25 @@ if (cmd === 'ls') {
     process.exit(0)
 }
 
+if (cmd === 'workspace' && args[1] === 'create') {
+    let wsPath = ''
+    let wsTitle = ''
+    for (let i = 2; i < args.length; i++) {
+        if (args[i] === '--path' && args[i + 1]) wsPath = args[++i]
+        else if (args[i] === '--title' && args[i + 1]) wsTitle = args[++i]
+    }
+    state.workspaces = state.workspaces || {}
+    const wsId = 'wks_mock_' + (Object.keys(state.workspaces).length + 1)
+    state.workspaces[wsId] = { workspaceId: wsId, path: wsPath, title: wsTitle }
+    saveState(state)
+    console.log(JSON.stringify({ workspaceId: wsId, title: wsTitle, path: wsPath }))
+    process.exit(0)
+}
+
 if (cmd === 'run') {
     let title = ''
     let cwd = ''
+    let workspaceId = ''
     let provider = ''
     let model = ''
     let thinking = ''
@@ -177,6 +193,7 @@ if (cmd === 'run') {
         const a = args[i]
         if (a === '--title') title = args[++i]
         else if (a === '--cwd') cwd = args[++i]
+        else if (a === '--workspace') workspaceId = args[++i]
         else if (a === '--provider') provider = args[++i]
         else if (a === '--model') model = args[++i]
         else if (a === '--thinking') thinking = args[++i]
@@ -199,6 +216,7 @@ if (cmd === 'run') {
         id,
         title,
         cwd,
+        workspaceId,
         provider,
         model,
         thinking,
@@ -583,6 +601,8 @@ describe('PaseoBackend', () => {
                 .map((l) => JSON.parse(l))
             expect(Object.keys(state.agents)).toEqual(['paseo-agent-1'])
             expect(state.agents['paseo-agent-1'].title).toBe('需求讨论 (飞书)')
+            expect(state.agents['paseo-agent-1'].workspaceId).toBe('wks_mock_1')
+            expect(state.workspaces['wks_mock_1'].title).toBe('需求讨论 (飞书)')
             expect(state.agents['paseo-agent-1'].provider).toBe('opencode')
             expect(state.agents['paseo-agent-1'].model).toBe(
                 'google-ai-plan/gemini-4-neon',

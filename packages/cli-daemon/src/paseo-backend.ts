@@ -369,6 +369,18 @@ function parseJsonFromOutput<T>(raw: string): T {
     return parsed as T
 }
 
+export function extractWorkspaceIdFromOutput(payload: unknown): string {
+    if (!payload || typeof payload !== 'object') return ''
+    const rec = payload as Record<string, any>
+    const direct =
+        rec.workspaceId ??
+        rec.id ??
+        rec.Id ??
+        rec.workspace?.workspaceId ??
+        rec.workspace?.id
+    return typeof direct === 'string' ? direct.trim() : ''
+}
+
 export function extractAgentIdFromRunOutput(payload: unknown): string {
     if (!payload || typeof payload !== 'object') return ''
     const rec = payload as Record<string, any>
@@ -1350,9 +1362,49 @@ export class PaseoBackend implements AgentBackend {
                         ? tracked.thinking
                         : undefined
 
+                // Create a dedicated local workspace titled after the Feishu topic/chat
+                // so Paseo's sidebar and workspace header display "<topic>(飞书)" instead
+                // of the raw project folder basename.
+                let paseoWorkspaceId = ''
+                if (tracked.title && tracked.cwd) {
+                    try {
+                        const wsResult = await this.runJson<unknown>(
+                            [
+                                'workspace',
+                                'create',
+                                '--isolation',
+                                'local',
+                                '--path',
+                                tracked.cwd,
+                                '--title',
+                                tracked.title,
+                                '--no-background',
+                                '--json',
+                            ],
+                            15_000,
+                        )
+                        paseoWorkspaceId =
+                            extractWorkspaceIdFromOutput(wsResult)
+                    } catch (wsErr) {
+                        this.options.logger?.warn?.(
+                            'paseo.workspace_create_fallback',
+                            {
+                                error:
+                                    wsErr instanceof Error
+                                        ? wsErr.message
+                                        : String(wsErr),
+                            },
+                        )
+                    }
+                }
+
                 const runArgs = ['run', '--no-wait', '--json']
                 if (tracked.title) runArgs.push('--title', tracked.title)
-                if (tracked.cwd) runArgs.push('--cwd', tracked.cwd)
+                if (paseoWorkspaceId) {
+                    runArgs.push('--workspace', paseoWorkspaceId)
+                } else if (tracked.cwd) {
+                    runArgs.push('--cwd', tracked.cwd)
+                }
                 if (providerName) runArgs.push('--provider', providerName)
                 if (modelName) runArgs.push('--model', modelName)
                 if (effectiveThinking) {
