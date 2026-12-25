@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Release](https://img.shields.io/github/v/release/zhilig51-eng/feishu-agent-bridge)](https://github.com/zhilig51-eng/feishu-agent-bridge/releases)
 
-Control local or remote AI coding agents (OpenCode, DeepSeek Harness, Claude Code ACP, Codex ACP, Gemini CLI, or any [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent) directly from Feishu / Lark on mobile or desktop.
+Control local or remote AI coding agents (OpenCode, DeepSeek Harness, Paseo, Claude Code ACP, Codex ACP, Gemini CLI, or any [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent) directly from Feishu / Lark on mobile or desktop.
 
 ## Highlights
 
@@ -40,7 +40,7 @@ For non-terminal users, `packages/desktop` packages the entire bridge (including
 
 - Visual Feishu QR code binding (and manual App ID / Secret mode)
 - Per-member **Access Whitelist** with `Read` / `Build` permissions & group member picker
-- Auto-detection of locally installed ACP agents (OpenCode, DeepSeek Harness, Claude Code, Codex, Gemini CLI)
+- Auto-detection of locally installed agents (OpenCode, DeepSeek Harness, Paseo, Claude Code, Codex, Gemini CLI) plus custom agent presets
 - Native OS folder picker for project workspaces
 - Launch-at-login autostart & close-to-tray background operation
 - One-click copyable MCP client config JSON (using the bundled sidecar binary, no Bun/Node required) and live log stream
@@ -104,6 +104,11 @@ Examples with other ACP agents:
 ```bash
 # DeepSeek Harness (auto-detects DeepSeek Harness.app bundled dsh CLI)
 bun run start start --acp "dsh --profile acp" -w ~/projects/app
+
+# Paseo (local or remote daemon; live sync with Paseo Desktop & Mobile)
+bun run start start --acp "paseo" -w ~/projects/app
+# Or target a remote Paseo host:
+bun run start start --acp "paseo --host 10.0.0.5:6767" -w ~/projects/app
 
 # Claude Code ACP
 bun run start start --acp "npx @zed-industries/claude-code-acp" -w ~/projects/app
