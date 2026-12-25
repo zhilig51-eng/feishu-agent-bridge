@@ -1,6 +1,6 @@
 {
     "name": "@feishu-agent-bridge/mcp-server",
-    "version": "0.1.8",
+    "version": "0.1.9",
     "description": "Zero-dependency stdio MCP server exposing Feishu/Lark messaging, history, and attachment tools.",
     "license": "MIT",
     "type": "module",
