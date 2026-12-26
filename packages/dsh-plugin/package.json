@@ -1,6 +1,6 @@
 {
     "name": "@feishu-agent-bridge/dsh-plugin",
-    "version": "0.1.10",
+    "version": "0.1.11",
     "description": "DeepSeek Harness Desktop plugin that exposes a local authenticated ACP bridge for live session & message sync with Feishu Agent Bridge.",
     "license": "MIT",
     "type": "module",
