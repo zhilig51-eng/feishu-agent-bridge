@@ -39,12 +39,18 @@ interface DshSession {
     header?: { cwd?: string }
 }
 
+interface DshAgentModelControl {
+    select?(selection: ModelSelection): void
+    current?: ModelSelection
+}
+
 interface DshAgent {
     id: string
     session: DshSession
     ctx: DshContext
     status?: string
-    options?: { provider?: string; model?: string }
+    options?: { provider?: string; model?: string; reasoningEffort?: string }
+    model?: DshAgentModelControl
     followup(message: unknown): void
     cancel(cause: { kind: string }): void
 }
@@ -66,12 +72,20 @@ export interface DshContext {
         create(options: {
             sessionId: string
             meta?: { cwd?: string }
-            agentOptions?: { provider?: string; model?: string }
+            agentOptions?: {
+                provider?: string
+                model?: string
+                reasoningEffort?: string
+            }
             setup?: (agentCtx: DshContext) => void | Promise<void>
         }): Promise<DshAgentHandle>
         resume(options: {
             resumeSessionId: string
-            agentOptions?: { provider?: string; model?: string }
+            agentOptions?: {
+                provider?: string
+                model?: string
+                reasoningEffort?: string
+            }
             setup?: (agentCtx: DshContext) => void | Promise<void>
         }): Promise<DshAgentHandle>
         get(id: string): DshAgent | undefined
@@ -589,15 +603,39 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
         return state
     }
 
+    function applyModelSelection(
+        agent: DshAgent | undefined,
+        sel: ModelSelection | undefined,
+    ): boolean {
+        if (!agent || !sel?.provider || !sel?.model) return false
+        if (typeof agent.model?.select === 'function') {
+            agent.model.select({
+                provider: sel.provider,
+                model: sel.model,
+                ...(sel.reasoningEffort
+                    ? { reasoningEffort: sel.reasoningEffort }
+                    : {}),
+            })
+            return true
+        }
+        return false
+    }
+
     function installSessionHooks(
         agentCtx: DshContext,
         sessionId: string,
     ): void {
         const state = ensureManagedState(sessionId)
 
-        // Apply per-session model & reasoningEffort selected via Feishu / ACP
+        // Legacy fallback for older DeepSeek Harness builds without agent.model.select().
+        // Newer DSH fixes provider/model/reasoningEffort during step preparation via
+        // agent.model.select() and throws if agent/request proposes a different value.
         agentCtx.on('agent/request', async (_payload: any, next: () => any) => {
             const base = await next()
+            const liveAgent = ctx.agents.get(sessionId)
+            if (typeof liveAgent?.model?.select === 'function') {
+                return base
+            }
             const sel = state.selection.current
             if (!sel) return base
             const nextCfg = {
@@ -733,6 +771,9 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                       agentOptions: {
                           provider: def.provider,
                           model: def.model,
+                          ...(def.reasoningEffort
+                              ? { reasoningEffort: def.reasoningEffort }
+                              : {}),
                       },
                   }
                 : {}),
@@ -741,6 +782,7 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
             },
         })
         ownedHandles.set(sessionId, handle)
+        applyModelSelection(handle.agent, state.selection.current)
         const targetCwd = cwd || handle.agent.session.header?.cwd || ''
         if (targetCwd) await attachToWorkspace(targetCwd, sessionId)
         return handle.agent
@@ -874,6 +916,7 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                 })
 
                 try {
+                    applyModelSelection(agent, state.selection.current)
                     agent.followup(msg)
                 } catch (err) {
                     finishReject(
@@ -935,6 +978,9 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                           agentOptions: {
                               provider: def.provider,
                               model: def.model,
+                              ...(def.reasoningEffort
+                                  ? { reasoningEffort: def.reasoningEffort }
+                                  : {}),
                           },
                       }
                     : {}),
@@ -943,6 +989,7 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                 },
             })
             ownedHandles.set(sessionId, handle)
+            applyModelSelection(handle.agent, state.selection.current)
             await attachToWorkspace(cwd, sessionId)
 
             const sessionTitle = getOptionalService(ctx, 'sessionTitle')
@@ -1050,6 +1097,7 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                     provider: decoded.provider,
                     model: decoded.model,
                 }
+                applyModelSelection(agent, state.selection.current)
             } else if (
                 configId === 'reasoning_effort' ||
                 configId === 'thinking' ||
@@ -1060,6 +1108,7 @@ export function apply(ctx: DshContext, options: ApplyOptions = {}): void {
                     reasoningEffort:
                         value && value !== 'default' ? value : undefined,
                 }
+                applyModelSelection(agent, state.selection.current)
             } else if (configId === 'mode') {
                 const permissionPresets = getOptionalService(
                     ctx,

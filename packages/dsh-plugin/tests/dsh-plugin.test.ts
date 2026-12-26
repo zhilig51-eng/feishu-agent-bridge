@@ -18,7 +18,8 @@ afterEach(async () => {
     }
 })
 
-function createMockDshContext() {
+function createMockDshContext(opts: { strictModelSelect?: boolean } = {}) {
+    const strictModelSelect = opts.strictModelSelect !== false
     const listeners = new Map<string, Set<(...args: any[]) => any>>()
     const agentHooks = new Map<string, Map<string, (...args: any[]) => any>>()
     const agents = new Map<string, any>()
@@ -57,29 +58,80 @@ function createMockDshContext() {
                 }
                 const agentCtx = makeAgentCtx(opts.sessionId)
                 await opts.setup?.(agentCtx)
+                let fixedSelection: {
+                    provider: string
+                    model: string
+                    reasoningEffort?: string
+                } = {
+                    provider:
+                        opts.agentOptions?.provider || 'deepseek-official',
+                    model: opts.agentOptions?.model || 'deepseek-v4-flash',
+                    ...(opts.agentOptions?.reasoningEffort
+                        ? {
+                              reasoningEffort:
+                                  opts.agentOptions.reasoningEffort,
+                          }
+                        : {}),
+                }
                 const agent = {
                     id: opts.sessionId,
                     session,
                     ctx: agentCtx,
                     options: opts.agentOptions,
+                    ...(strictModelSelect
+                        ? {
+                              model: {
+                                  select(nextSel: {
+                                      provider: string
+                                      model: string
+                                      reasoningEffort?: string
+                                  }) {
+                                      fixedSelection = {
+                                          provider: nextSel.provider,
+                                          model: nextSel.model,
+                                          ...(nextSel.reasoningEffort
+                                              ? {
+                                                    reasoningEffort:
+                                                        nextSel.reasoningEffort,
+                                                }
+                                              : {}),
+                                      }
+                                  },
+                              },
+                          }
+                        : {}),
                     followup(msg: any) {
                         const text = msg?.content?.[0]?.text || ''
                         const hooks = agentHooks.get(opts.sessionId)
                         void (async () => {
+                            const prepared = { ...fixedSelection }
                             const reqHook = hooks?.get('agent/request')
                             const cfg = reqHook
                                 ? await reqHook({}, async () => ({
-                                      provider:
-                                          opts.agentOptions?.provider ||
-                                          'deepseek-official',
-                                      model:
-                                          opts.agentOptions?.model ||
-                                          'deepseek-v4-flash',
+                                      ...prepared,
                                   }))
-                                : {
-                                      provider: 'deepseek-official',
-                                      model: 'deepseek-v4-flash',
-                                  }
+                                : { ...prepared }
+
+                            if (
+                                strictModelSelect &&
+                                (cfg.provider !== prepared.provider ||
+                                    cfg.model !== prepared.model ||
+                                    cfg.reasoningEffort !==
+                                        prepared.reasoningEffort)
+                            ) {
+                                emit('session/event', session, {
+                                    type: 'turn/end',
+                                    data: {
+                                        reason: {
+                                            kind: 'error',
+                                            error: {
+                                                message: `agent/request proposed reasoning effort "${cfg.reasoningEffort ?? 'adapter default'}" after step preparation fixed "${prepared.reasoningEffort ?? 'adapter default'}"; use agent.model.select() before step preparation`,
+                                            },
+                                        },
+                                    },
+                                })
+                                return
+                            }
 
                             if (text === '[NEED_APPROVAL]') {
                                 const approvalHook =
