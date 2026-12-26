@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+    mkdir,
+    mkdtemp,
+    readFile,
+    rm,
+    symlink,
+    writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -80,6 +87,20 @@ describe('Node/Bun runtime adapter', () => {
         })
         const listed = await ws2.listWorkspaces()
         expect(listed.some((item) => item.id === created.id)).toBe(true)
+
+        // Hot-updating linkedWorkspaces exposes newly added folders immediately
+        const secondDir = join(root, 'zed')
+        await mkdir(secondDir, { recursive: true })
+        ws2.setLinkedWorkspaces([projectDir, secondDir])
+        const updatedList = await ws2.listWorkspaces()
+        const linkedNames = updatedList
+            .filter((item) => item.kind === 'linked')
+            .map((item) => item.name)
+        expect(linkedNames).toEqual([projectDir.split('/').pop()!, 'zed'])
+        const zedWs = updatedList.find((item) => item.name === 'zed')!
+        expect(ws2.resolveWorkspaceDir(zedWs.id)).toBe(secondDir)
+        ws2.setLinkedWorkspaces([secondDir, projectDir])
+        expect(ws2.defaultLinkedWorkspaceId).toBe(zedWs.id)
     })
 
     test('NodeTransport handles HTTP, base64, redirect rejection, multipart upload, download, and binary WebSocket pull queue', async () => {

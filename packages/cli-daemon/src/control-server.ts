@@ -345,6 +345,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
               close(): Promise<void>
           })
         | null = null
+    let activeRuntime: ReturnType<typeof createNodeRuntime> | null = null
     let activeQrFlow: Awaited<ReturnType<typeof begin>> | null = null
     let paseoStatusCache: {
         key: string
@@ -392,6 +393,7 @@ export async function startControlServer(options: ControlServerOptions = {}) {
             },
         })
         configureRuntime(runtime.deps)
+        activeRuntime = runtime
         return runtime
     }
 
@@ -793,6 +795,20 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                     await saveConfig()
                     if (daemonStatus === 'stopped') {
                         buildRuntime()
+                    } else if (activeRuntime) {
+                        const liveWorkspaces = config.workspaces.length
+                            ? config.workspaces
+                            : [homedir()]
+                        activeRuntime.workspace.setLinkedWorkspaces(
+                            liveWorkspaces,
+                        )
+                        activeRuntime.deps.config.defaultWorkspaceId =
+                            config.isolatedWorkspaces
+                                ? undefined
+                                : activeRuntime.workspace
+                                      .defaultLinkedWorkspaceId
+                        activeRuntime.deps.config.brandName =
+                            config.brandName || 'Agent'
                     }
                     pushLog('info', '配置已保存')
                     await notifyState()

@@ -36,6 +36,7 @@ import {
 
 export interface NodeWorkspaceFS extends WorkspaceFS {
     resolveWorkspaceDir(workspaceId: string): string | undefined
+    setLinkedWorkspaces(paths: string[]): void
     defaultLinkedWorkspaceId?: string
 }
 
@@ -486,16 +487,18 @@ export function createLocalWorkspaceFS(options: {
 }): NodeWorkspaceFS {
     const managedRoot = resolve(options.managedRoot)
     const indexPath = join(managedRoot, '.workspaces.json')
-    const linked = (options.linkedWorkspaces || []).map((rawPath) => {
-        const abs = resolve(rawPath)
-        return {
-            id: stableWorkspaceId('linked', abs),
-            name: basename(abs) || abs,
-            path: abs,
-            kind: 'linked' as const,
-            managed: false,
-        }
-    })
+    const buildLinked = (paths: string[]) =>
+        paths.map((rawPath) => {
+            const abs = resolve(rawPath)
+            return {
+                id: stableWorkspaceId('linked', abs),
+                name: basename(abs) || abs,
+                path: abs,
+                kind: 'linked' as const,
+                managed: false,
+            }
+        })
+    let linked = buildLinked(options.linkedWorkspaces || [])
     const managedMap = new Map<string, ManagedWorkspaceRecord>()
     let loadedIndex = false
 
@@ -558,6 +561,10 @@ export function createLocalWorkspaceFS(options: {
 
     const fsAdapter: NodeWorkspaceFS = {
         resolveWorkspaceDir,
+        setLinkedWorkspaces(paths: string[]) {
+            linked = buildLinked(paths)
+            fsAdapter.defaultLinkedWorkspaceId = linked[0]?.id
+        },
         defaultLinkedWorkspaceId: linked[0]?.id,
 
         async listWorkspaces(): Promise<WorkspaceInfo[]> {
