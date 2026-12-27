@@ -527,10 +527,16 @@ pre,
     flex-shrink: 0;
 }
 
+.agent-edit-btn,
 .agent-del-btn {
     width: 22px;
     height: 22px;
     padding: 0;
+}
+
+.agent-edit-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text);
 }
 
 .modal-sm {

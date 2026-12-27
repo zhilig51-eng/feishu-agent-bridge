@@ -711,15 +711,25 @@ export async function startControlServer(options: ControlServerOptions = {}) {
                     }
                     const prev = config.customAgents || []
                     const idx = prev.findIndex((a) => a.id === id)
+                    const prevCmd = idx >= 0 ? prev[idx].command.trim() : ''
                     config.customAgents =
                         idx >= 0
                             ? prev.map((a, i) => (i === idx ? entry : a))
                             : [...prev, entry]
-                    if (body.select !== false) {
+                    if (
+                        body.select === true ||
+                        (body.select !== false &&
+                            (idx < 0 || config.acpCommand.trim() === prevCmd))
+                    ) {
                         config.acpCommand = command
                     }
                     await saveConfig()
-                    pushLog('info', `已添加自定义 Agent：${name} (${command})`)
+                    pushLog(
+                        'info',
+                        idx >= 0
+                            ? `已更新自定义 Agent：${name} (${command})`
+                            : `已添加自定义 Agent：${name} (${command})`,
+                    )
                     await notifyState()
                     return json(req, {
                         ok: true,

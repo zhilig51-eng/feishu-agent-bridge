@@ -140,7 +140,12 @@ let pickerDefaultAccess: 'read' | 'build' = 'read'
 let pickerPermissionError = false
 let pickerPartialError = false
 let addAgentModalOpen = false
-let addAgentDraft = { name: '', command: '', hint: '' }
+let addAgentDraft: {
+    id?: string
+    name: string
+    command: string
+    hint: string
+} = { name: '', command: '', hint: '' }
 
 const viewRoot = document.getElementById('view-root')!
 const sidebarStatus = document.getElementById('sidebar-status')!
@@ -338,6 +343,7 @@ async function saveWhitelist(entries: WhitelistEntry[]): Promise<void> {
 }
 
 const trashIconSvg = `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4M4.2 4.2l.6 8.8a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-8.8"/><path d="M6.7 7v4.2M9.3 7v4.2"/></svg>`
+const editIconSvg = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.5a1.5 1.5 0 0 1 2.1 2.1L6.2 11.8l-3 .9.9-3 7.2-7.2Z"/><path d="M9.8 4l2.2 2.2"/></svg>`
 
 function renderWhitelistPickerModal(s: BridgeSnapshot): string {
     if (!pickerOpen) return ''
@@ -724,11 +730,14 @@ function renderAccount(s: BridgeSnapshot): string {
 
 function renderAddAgentModal(): string {
     if (!addAgentModalOpen) return ''
+    const isEdit = Boolean(addAgentDraft.id)
+    const modalTitle = isEdit ? '编辑自定义 Agent' : '手动添加 ACP Agent'
+    const submitLabel = isEdit ? '保存修改' : '添加并选用'
     return `
         <div class="modal-backdrop" data-backdrop="add-agent">
-            <div class="modal modal-sm" role="dialog" aria-modal="true" aria-label="手动添加 ACP Agent">
+            <div class="modal modal-sm" role="dialog" aria-modal="true" aria-label="${modalTitle}">
                 <div class="modal-header">
-                    <h2 class="modal-title">手动添加 ACP Agent</h2>
+                    <h2 class="modal-title">${modalTitle}</h2>
                     <button class="icon-btn" type="button" title="关闭" aria-label="关闭" data-action="close-add-agent-modal">✕</button>
                 </div>
                 <div class="modal-body-form">
@@ -751,7 +760,7 @@ function renderAddAgentModal(): string {
                 </div>
                 <div class="modal-foot">
                     <button class="btn" type="button" data-action="close-add-agent-modal">取消</button>
-                    <button class="btn btn-primary" type="button" data-action="submit-custom-agent" ${busyAction ? 'disabled' : ''}>添加并选用</button>
+                    <button class="btn btn-primary" type="button" data-action="submit-custom-agent" ${busyAction ? 'disabled' : ''}>${submitLabel}</button>
                 </div>
             </div>
         </div>
@@ -768,8 +777,8 @@ function renderAgent(s: BridgeSnapshot): string {
                 : a.custom
                   ? '自定义'
                   : '未安装'
-            const delBtn = a.custom
-                ? `<button class="icon-btn agent-del-btn" type="button" title="删除自定义 Agent" aria-label="删除自定义 Agent" data-action="delete-custom-agent" data-agent-id="${esc(a.id)}">${trashIconSvg}</button>`
+            const customBtns = a.custom
+                ? `<button class="icon-btn agent-edit-btn" type="button" title="编辑自定义 Agent" aria-label="编辑自定义 Agent" data-action="edit-custom-agent" data-agent-id="${esc(a.id)}">${editIconSvg}</button><button class="icon-btn agent-del-btn" type="button" title="删除自定义 Agent" aria-label="删除自定义 Agent" data-action="delete-custom-agent" data-agent-id="${esc(a.id)}">${trashIconSvg}</button>`
                 : ''
             return `
                 <div class="agent-card ${selected ? 'selected' : ''}" role="button" tabindex="0" data-pick-agent="${esc(a.command)}">
@@ -777,7 +786,7 @@ function renderAgent(s: BridgeSnapshot): string {
                         <span class="agent-card-name">${esc(a.name)}</span>
                         <div class="agent-card-badges">
                             <span class="tag ${badgeClass}">${badgeText}</span>
-                            ${delBtn}
+                            ${customBtns}
                         </div>
                     </div>
                     <div class="row-sub">${esc(a.hint)}</div>
@@ -1040,6 +1049,27 @@ viewRoot.addEventListener('click', async (ev) => {
         nameInput?.focus()
         return
     }
+    if (action === 'edit-custom-agent') {
+        const id = target.dataset.agentId || ''
+        if (!id) return
+        const saved = (state.config.customAgents || []).find((c) => c.id === id)
+        const detected = state.detectedAgents.find((a) => a.id === id)
+        const source = saved || detected
+        if (!source) return
+        addAgentDraft = {
+            id: source.id,
+            name: source.name,
+            command: source.command,
+            hint: saved?.hint || '',
+        }
+        addAgentModalOpen = true
+        render()
+        const nameInput = document.getElementById(
+            'custom-agent-name',
+        ) as HTMLInputElement | null
+        nameInput?.focus()
+        return
+    }
     if (action === 'close-add-agent-modal') {
         addAgentModalOpen = false
         render()
@@ -1056,6 +1086,7 @@ viewRoot.addEventListener('click', async (ev) => {
             'custom-agent-hint',
         ) as HTMLInputElement | null
         addAgentDraft = {
+            ...(addAgentDraft.id ? { id: addAgentDraft.id } : {}),
             name: nameInput?.value || '',
             command: cmdInput?.value || '',
             hint: hintInput?.value || '',
@@ -1271,20 +1302,36 @@ viewRoot.addEventListener('click', async (ev) => {
                 showToast('请填写 Agent 名称和启动命令')
                 return
             }
+            const isEdit = Boolean(addAgentDraft.id)
+            const prevEntry = isEdit
+                ? (state.config.customAgents || []).find(
+                      (c) => c.id === addAgentDraft.id,
+                  )
+                : undefined
+            const wasSelected = Boolean(
+                prevEntry &&
+                state.config.acpCommand.trim() === prevEntry.command.trim(),
+            )
             busyAction = true
             render()
             const res = await api<{ ok: boolean; state: BridgeSnapshot }>(
                 '/api/agents/custom',
                 {
                     method: 'POST',
-                    body: { name, command, hint, select: true },
+                    body: {
+                        ...(addAgentDraft.id ? { id: addAgentDraft.id } : {}),
+                        name,
+                        command,
+                        hint,
+                        select: !isEdit || wasSelected,
+                    },
                 },
             )
             state = res.state
             addAgentModalOpen = false
             busyAction = false
             render()
-            showToast(`已添加并选用 ${name}`)
+            showToast(isEdit ? `已更新 ${name}` : `已添加并选用 ${name}`)
             return
         } else if (action === 'delete-custom-agent') {
             const id = target.dataset.agentId || ''
