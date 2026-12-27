@@ -511,4 +511,154 @@ describe('AcpBackend (JSON-RPC 2.0 over stdio)', () => {
             await rm(root, { recursive: true, force: true })
         }
     })
+
+    test('Codex ACP strips model metadata warning, syncs local title (jsonl + sqlite), releases lock after turn, and resumes on next turn', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'fab-codex-acp-'))
+        const codexHome = join(root, '.codex')
+        await mkdir(codexHome, { recursive: true })
+        const eventsLog = join(root, 'events.jsonl')
+        const mockScript = join(root, 'mock-codex-acp.ts')
+
+        // Prepare a Codex-shaped state_5.sqlite database with a threads table
+        const { Database } = await import('bun:sqlite')
+        const dbPath = join(codexHome, 'state_5.sqlite')
+        const initDb = new Database(dbPath)
+        initDb.exec(
+            'CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, cwd TEXT);',
+        )
+        initDb.close()
+
+        await writeFile(
+            mockScript,
+            `#!/usr/bin/env bun
+import { appendFileSync } from 'node:fs'
+import * as readline from 'node:readline'
+import { Database } from 'bun:sqlite'
+
+const eventsLog = process.env.EVENTS_LOG!
+const dbPath = process.env.DB_PATH!
+const rl = readline.createInterface({ input: process.stdin })
+const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
+
+rl.on('line', (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    const msg = JSON.parse(trimmed)
+    appendFileSync(eventsLog, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n')
+
+    if (msg.method === 'initialize') {
+        write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'codex-acp', version: '0.10.0' },
+                agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { resume: {}, close: {} },
+                },
+            },
+        })
+        return
+    }
+    if (msg.method === 'session/new') {
+        const sid = 'codex-thread-1'
+        const db = new Database(dbPath)
+        db.query('INSERT OR REPLACE INTO threads (id, title, cwd) VALUES (?, ?, ?)').run(sid, 'Auto prompt title', msg.params?.cwd || '')
+        db.close()
+        write({ jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } })
+        return
+    }
+    if (msg.method === 'session/resume' || msg.method === 'session/load') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params?.sessionId } })
+        return
+    }
+    if (msg.method === 'session/close') {
+        write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+        return
+    }
+    if (msg.method === 'session/set_title') {
+        write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } })
+        return
+    }
+    if (msg.method === 'session/prompt') {
+        const sid = msg.params?.sessionId
+        const text = msg.params?.prompt?.[0]?.text || ''
+        write({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+                sessionId: sid,
+                update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: {
+                        type: 'text',
+                        text: 'Model metadata for \`gpt-6.3-astra\` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.你好！(' + text + ')',
+                    },
+                },
+            },
+        })
+        write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+        return
+    }
+    write({ jsonrpc: '2.0', id: msg.id, result: {} })
+})
+`,
+            'utf8',
+        )
+
+        try {
+            const acp = new AcpBackend({
+                command: ['bun', 'run', mockScript],
+                env: { EVENTS_LOG: eventsLog, DB_PATH: dbPath },
+                resolveWorkspacePath: () => root,
+                defaultCwd: root,
+                codexHome,
+            })
+            activeBackends.push(acp)
+
+            const sess = await acp.createSession({
+                workspaceId: 'ws_1',
+                title: '测试2(飞书)',
+                access: 'build',
+            })
+            expect(sess.id).toBe('codex-thread-1')
+
+            const t1 = await acp.sendMessage(sess.id, '你好')
+            const r1 = await waitForTurn(acp, sess.id, t1)
+            expect(r1.state).toBe('done')
+            expect(r1.text).toBe('你好！(你好)')
+
+            // Wait briefly for post-turn title sync & lock release
+            await new Promise((r) => setTimeout(r, 80))
+
+            const idxRaw = await readFile(
+                join(codexHome, 'session_index.jsonl'),
+                'utf8',
+            )
+            expect(idxRaw).toContain('"thread_name":"测试2(飞书)"')
+
+            const checkDb = new Database(dbPath, { readonly: true })
+            const row = checkDb
+                .query('SELECT title FROM threads WHERE id = ?')
+                .get('codex-thread-1') as { title?: string } | null
+            checkDb.close()
+            expect(row?.title).toBe('测试2(飞书)')
+
+            // Next turn must transparently resume the closed session
+            const t2 = await acp.sendMessage(sess.id, '第二句')
+            const r2 = await waitForTurn(acp, sess.id, t2)
+            expect(r2.state).toBe('done')
+            expect(r2.text).toBe('你好！(第二句)')
+
+            const methods = (await readFile(eventsLog, 'utf8'))
+                .trim()
+                .split('\n')
+                .map((l) => JSON.parse(l).method)
+            expect(methods).toContain('session/close')
+            expect(methods).toContain('session/resume')
+        } finally {
+            await rm(root, { recursive: true, force: true })
+        }
+    })
 })

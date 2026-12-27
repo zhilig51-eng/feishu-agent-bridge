@@ -3,9 +3,9 @@ import {
     spawn,
     type ChildProcessWithoutNullStreams,
 } from 'node:child_process'
-import { rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createConnection, type Socket } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import {
     type AgentBackend,
@@ -47,6 +47,8 @@ export interface AcpBackendOptions {
     handshakeTimeoutMs?: number
     /** Optional override for DeepSeek Harness home directory (defaults to $DSH_HOME or ~/.dsh). */
     dshHome?: string
+    /** Optional override for Codex home directory (defaults to $CODEX_HOME or ~/.codex). */
+    codexHome?: string
     /** Optional logger. */
     logger?: Logger
 }
@@ -98,6 +100,9 @@ function makeRpcError(err: any): RpcErrorWithData {
     if (err?.data !== undefined) e.data = err.data
     return e
 }
+
+const CODEX_METADATA_WARNING_RE =
+    /Model metadata for `[^`]+` not found\. Defaulting to fallback metadata; this can degrade performance and cause issues\.\s*/g
 
 const MUTATING_TOOL_KINDS = new Set([
     'edit',
@@ -290,6 +295,7 @@ export class AcpBackend implements AgentBackend {
     private supportsImages = false
     private supportsLoadSession = false
     private supportsResumeSession = false
+    private supportsCloseSession = false
     private resolvedBin = ''
     private agentName = ''
     private advertisedModels: AgentModelInfo[] = []
@@ -367,6 +373,146 @@ export class AcpBackend implements AgentBackend {
         return /^dsh(?:\.(?:cmd|exe|bat))?$/i.test(
             basename(this.options.command[0] || ''),
         )
+    }
+
+    private isCodexAgent(): boolean {
+        if (this.agentName.toLowerCase().includes('codex')) return true
+        return this.options.command.some((tok) => /codex/i.test(tok))
+    }
+
+    private resolveCodexHome(): string {
+        return (
+            this.options.codexHome?.trim() ||
+            this.options.env?.CODEX_HOME?.trim() ||
+            process.env.CODEX_HOME?.trim() ||
+            join(homedir(), '.codex')
+        )
+    }
+
+    private async retireIdleChildPreservingSessions(): Promise<void> {
+        const child = this.child
+        if (!child || this.hasActiveTurn()) return
+        this.child = null
+        this.initPromise = null
+        for (const sess of this.sessions.values()) {
+            sess.detached = true
+        }
+        if (!child.killed && child.exitCode === null) {
+            try {
+                child.stdin.end()
+            } catch {}
+            try {
+                child.kill('SIGTERM')
+            } catch {}
+            await new Promise<void>((resolveExit) => {
+                const timer = setTimeout(() => {
+                    try {
+                        child.kill('SIGKILL')
+                    } catch {}
+                    resolveExit()
+                }, 1000)
+                child.once('exit', () => {
+                    clearTimeout(timer)
+                    resolveExit()
+                })
+            })
+        }
+    }
+
+    private async syncCodexLocalTitle(
+        sessionId: string,
+        title: string,
+    ): Promise<void> {
+        const codexHome = this.resolveCodexHome()
+        try {
+            const info = await stat(codexHome)
+            if (!info.isDirectory()) return
+        } catch {
+            return
+        }
+
+        // 1. Append to ~/.codex/session_index.jsonl
+        try {
+            const indexLine =
+                JSON.stringify({
+                    id: sessionId,
+                    thread_name: title,
+                    updated_at: new Date().toISOString(),
+                }) + '\n'
+            await appendFile(
+                join(codexHome, 'session_index.jsonl'),
+                indexLine,
+                {
+                    encoding: 'utf8',
+                },
+            )
+        } catch {}
+
+        // 2. Update threads.title in ~/.codex/state_*.sqlite (used by Codex Desktop sidebar)
+        try {
+            const entries = await readdir(codexHome)
+            const sqliteFiles = entries
+                .filter((f) => /^state(?:_\d+)?\.sqlite$/i.test(f))
+                .sort()
+                .reverse()
+            if (!sqliteFiles.length) return
+            const sqliteMod = (await import('bun:sqlite').catch(
+                () => null,
+            )) as { Database?: any } | null
+            if (!sqliteMod?.Database) return
+            for (const file of sqliteFiles) {
+                let db: any = null
+                try {
+                    db = new sqliteMod.Database(join(codexHome, file))
+                    db.exec('PRAGMA busy_timeout = 2000;')
+                    const cols = db
+                        .query('PRAGMA table_info(threads);')
+                        .all() as Array<{ name?: string }>
+                    if (cols.some((c) => c?.name === 'title')) {
+                        db.query(
+                            'UPDATE threads SET title = ? WHERE id = ?;',
+                        ).run(title, sessionId)
+                    }
+                } catch {
+                    /* ignore locked or incompatible sqlite files */
+                } finally {
+                    try {
+                        db?.close?.()
+                    } catch {}
+                }
+            }
+        } catch {}
+    }
+
+    private async releaseCodexSessionLock(
+        session: TrackedSession,
+    ): Promise<void> {
+        if (!this.isCodexAgent()) return
+        if (!this.supportsLoadSession && !this.supportsResumeSession) return
+        if (session.activeTurn && session.activeTurn.state === 'pending') return
+
+        if (this.supportsCloseSession && this.isTransportAlive()) {
+            try {
+                await this.rpcRequest(
+                    'session/close',
+                    { sessionId: session.id },
+                    5000,
+                )
+                session.detached = true
+                return
+            } catch (err) {
+                if ((err as RpcErrorWithData)?.code === -32601) {
+                    this.supportsCloseSession = false
+                }
+            }
+        }
+
+        // Fallback when adapter does not expose session/close: retire the idle
+        // subprocess once all turns settle so Codex Desktop immediately unlocks
+        // the thread (no more "已在另一个应用中打开").
+        if (!session.detached && !this.hasActiveTurn()) {
+            await this.retireIdleChildPreservingSessions()
+        }
     }
 
     private hasActiveTurn(): boolean {
@@ -733,6 +879,9 @@ export class AcpBackend implements AgentBackend {
         this.supportsResumeSession = Boolean(
             initRes?.agentCapabilities?.sessionCapabilities?.resume,
         )
+        this.supportsCloseSession = Boolean(
+            initRes?.agentCapabilities?.sessionCapabilities?.close,
+        )
         this.agentName = String(initRes?.agentInfo?.name || '').trim()
         this.applyParsedConfig(parseConfigOptions(initRes))
     }
@@ -931,7 +1080,15 @@ export class AcpBackend implements AgentBackend {
             kind === 'agent_message' ||
             kind === 'message_chunk'
         ) {
-            const text = extractTextFromContent(update.content ?? update.text)
+            let text = extractTextFromContent(update.content ?? update.text)
+            if (text && CODEX_METADATA_WARNING_RE.test(text)) {
+                CODEX_METADATA_WARNING_RE.lastIndex = 0
+                this.options.logger?.warn?.(
+                    '[acp] filtered Codex model metadata fallback warning',
+                    { sessionId },
+                )
+                text = text.replace(CODEX_METADATA_WARNING_RE, '')
+            }
             if (
                 text &&
                 session.activeTurn &&
@@ -1056,25 +1213,40 @@ export class AcpBackend implements AgentBackend {
         })
     }
 
-    private syncSessionTitle(session: TrackedSession): Promise<void> {
+    private async syncSessionTitle(
+        session: TrackedSession,
+        opts: { codexLocalOnly?: boolean; skipCodexLocal?: boolean } = {},
+    ): Promise<void> {
         const title = (session.title || '').trim()
-        if (!title) return Promise.resolve()
+        if (!title) return
         if (this.agentName === 'deepseek-harness-desktop-acp') {
-            return this.rpcRequest(
+            await this.rpcRequest(
                 'session/set_title',
                 { sessionId: session.id, title },
                 5000,
-            )
-                .then(() => {})
-                .catch(() => {})
+            ).catch(() => {})
+            return
+        }
+        if (this.isCodexAgent()) {
+            if (!opts.codexLocalOnly && this.isTransportAlive()) {
+                await this.rpcRequest(
+                    'session/set_title',
+                    { sessionId: session.id, title },
+                    3000,
+                ).catch(() => {})
+            }
+            if (!opts.skipCodexLocal) {
+                await this.syncCodexLocalTitle(session.id, title)
+            }
+            return
         }
         if (
             !this.resolvedBin ||
             !this.agentName.toLowerCase().includes('opencode')
         ) {
-            return Promise.resolve()
+            return
         }
-        return new Promise((resolveDone) => {
+        await new Promise<void>((resolveDone) => {
             execFile(
                 this.resolvedBin,
                 [
@@ -1231,22 +1403,29 @@ export class AcpBackend implements AgentBackend {
     private async loadPersistedSession(
         sessionId: string,
     ): Promise<TrackedSession | null> {
-        const method = this.supportsLoadSession
-            ? 'session/load'
-            : this.supportsResumeSession
-              ? 'session/resume'
-              : ''
-        if (!method) return null
-        const tryLoad = (cwd: string) =>
-            this.rpcRequest(
-                method,
-                {
-                    sessionId,
-                    cwd,
-                    mcpServers: this.options.mcpServers || [],
-                },
-                this.options.handshakeTimeoutMs ?? 30000,
-            )
+        const methods: string[] = []
+        if (this.supportsResumeSession) methods.push('session/resume')
+        if (this.supportsLoadSession) methods.push('session/load')
+        if (!methods.length) return null
+        const tryLoad = async (cwd: string) => {
+            let lastErr: unknown = null
+            for (const method of methods) {
+                try {
+                    return await this.rpcRequest(
+                        method,
+                        {
+                            sessionId,
+                            cwd,
+                            mcpServers: this.options.mcpServers || [],
+                        },
+                        this.options.handshakeTimeoutMs ?? 30000,
+                    )
+                } catch (err) {
+                    lastErr = err
+                }
+            }
+            throw lastErr
+        }
 
         const prev = this.sessions.get(sessionId)
         let resolvedCwd = prev?.cwd || this.options.defaultCwd
@@ -1531,7 +1710,7 @@ export class AcpBackend implements AgentBackend {
             sessionId,
             prompt: contentBlocks,
         })
-            .then((res) => {
+            .then(async (res) => {
                 const stopReason = String(res?.stopReason || '')
                 if (stopReason === 'cancelled' || turnState.cancelled) {
                     turnState.state = 'failed'
@@ -1542,17 +1721,29 @@ export class AcpBackend implements AgentBackend {
                         typeof res?.output === 'string' &&
                         res.output
                     ) {
-                        turnState.chunks.push(res.output)
+                        const cleaned = res.output.replace(
+                            CODEX_METADATA_WARNING_RE,
+                            '',
+                        )
+                        if (cleaned) turnState.chunks.push(cleaned)
                     }
                     turnState.state = 'done'
                     if (session.title) {
-                        void this.syncSessionTitle(session)
+                        await this.syncSessionTitle(session, {
+                            skipCodexLocal: true,
+                        }).catch(() => {})
                     }
                 }
                 session.status = 'idle'
                 session.updatedAt = Date.now()
+                await this.releaseCodexSessionLock(session).catch(() => {})
+                if (session.title && this.isCodexAgent()) {
+                    await this.syncSessionTitle(session, {
+                        codexLocalOnly: true,
+                    }).catch(() => {})
+                }
             })
-            .catch((err: unknown) => {
+            .catch(async (err: unknown) => {
                 turnState.state = 'failed'
                 turnState.error = turnState.cancelled
                     ? ''
@@ -1561,6 +1752,7 @@ export class AcpBackend implements AgentBackend {
                       : String(err)
                 session.status = 'idle'
                 session.updatedAt = Date.now()
+                await this.releaseCodexSessionLock(session).catch(() => {})
             })
 
         return turnNumber

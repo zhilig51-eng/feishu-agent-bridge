@@ -821,10 +821,10 @@ export async function dispatch(
                 if (j.group && !(await policyNow()).allowBotMentions) {
                     j.marker = '[[NEEDS_CLARIFICATION_' + nonce() + ']]'
                     prompt =
-                        'Only if human input is required to complete this request, begin your answer with ' +
+                        bodyText +
+                        '\n\n[Only if human input is required to complete this request, begin your answer with ' +
                         j.marker +
-                        '. Never copy the prefix on request or when quoting.\n\n' +
-                        bodyText
+                        '. Never copy the prefix on request or when quoting.]'
                 }
                 j.started = Date.now()
                 await startReaction()

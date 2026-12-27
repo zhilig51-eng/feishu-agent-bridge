@@ -145,7 +145,7 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
         {
             id: 'claude-code',
             name: 'Claude Code',
-            command: 'npx -y @zed-industries/claude-code-acp',
+            command: 'npx -y @zed-industries/claude-code-acp@latest',
             installed: Boolean(claude),
             ...(claude ? { binaryPath: claude } : {}),
             hint: '通过官方 ACP 适配器连接本机 Claude Code',
@@ -153,7 +153,7 @@ export async function detectLocalAgents(): Promise<DetectedAgent[]> {
         {
             id: 'codex',
             name: 'Codex',
-            command: 'npx -y @zed-industries/codex-acp',
+            command: 'npx -y @zed-industries/codex-acp@latest',
             installed: Boolean(codex),
             ...(codex ? { binaryPath: codex } : {}),
             hint: '通过官方 ACP 适配器连接本机 Codex',
