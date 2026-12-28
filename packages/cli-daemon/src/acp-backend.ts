@@ -296,6 +296,7 @@ export class AcpBackend implements AgentBackend {
     private supportsLoadSession = false
     private supportsResumeSession = false
     private supportsCloseSession = false
+    private supportsSetTitle = true
     private resolvedBin = ''
     private agentName = ''
     private advertisedModels: AgentModelInfo[] = []
@@ -882,6 +883,7 @@ export class AcpBackend implements AgentBackend {
         this.supportsCloseSession = Boolean(
             initRes?.agentCapabilities?.sessionCapabilities?.close,
         )
+        this.supportsSetTitle = true
         this.agentName = String(initRes?.agentInfo?.name || '').trim()
         this.applyParsedConfig(parseConfigOptions(initRes))
     }
@@ -1241,33 +1243,45 @@ export class AcpBackend implements AgentBackend {
             return
         }
         if (
-            !this.resolvedBin ||
-            !this.agentName.toLowerCase().includes('opencode')
+            this.resolvedBin &&
+            this.agentName.toLowerCase().includes('opencode')
         ) {
+            await new Promise<void>((resolveDone) => {
+                execFile(
+                    this.resolvedBin,
+                    [
+                        'api',
+                        'session.update',
+                        '--param',
+                        `sessionID=${session.id}`,
+                        '-d',
+                        JSON.stringify({ title }),
+                    ],
+                    {
+                        cwd: session.cwd,
+                        env: {
+                            ...process.env,
+                            ...(this.options.env || {}),
+                        },
+                        timeout: 10000,
+                    },
+                    () => resolveDone(),
+                )
+            })
             return
         }
-        await new Promise<void>((resolveDone) => {
-            execFile(
-                this.resolvedBin,
-                [
-                    'api',
-                    'session.update',
-                    '--param',
-                    `sessionID=${session.id}`,
-                    '-d',
-                    JSON.stringify({ title }),
-                ],
-                {
-                    cwd: session.cwd,
-                    env: {
-                        ...process.env,
-                        ...(this.options.env || {}),
-                    },
-                    timeout: 10000,
-                },
-                () => resolveDone(),
+        if (!this.supportsSetTitle || !this.isTransportAlive()) return
+        try {
+            await this.rpcRequest(
+                'session/set_title',
+                { sessionId: session.id, title },
+                5000,
             )
-        })
+        } catch (err) {
+            if ((err as RpcErrorWithData)?.code === -32601) {
+                this.supportsSetTitle = false
+            }
+        }
     }
 
     async createSession(args: {

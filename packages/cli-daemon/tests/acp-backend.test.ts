@@ -661,4 +661,99 @@ rl.on('line', (line) => {
             await rm(root, { recursive: true, force: true })
         }
     })
+
+    test('syncs session title via session/set_title for generic ACP servers and gracefully skips -32601', async () => {
+        const root = await mkdtemp(join(tmpdir(), 'acp-generic-title-'))
+        const mockSupported = join(root, 'supported.ts')
+        const mockUnsupported = join(root, 'unsupported.ts')
+        const titlesLog = join(root, 'titles.log')
+        const callsLog = join(root, 'calls.log')
+
+        await writeFile(
+            mockSupported,
+            `import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "custom-acp", version: "1.0" }, agentCapabilities: {} } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "ses_1" } }) + "\\n");
+  } else if (msg.method === "session/set_title") {
+    appendFileSync(process.env.TITLES_LOG!, JSON.stringify(msg.params) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\\n");
+  }
+});
+`,
+            'utf8',
+        )
+
+        await writeFile(
+            mockUnsupported,
+            `import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+let seq = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "plain-acp", version: "1.0" }, agentCapabilities: {} } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "ses_" + (++seq) } }) + "\\n");
+  } else if (msg.method === "session/set_title") {
+    appendFileSync(process.env.CALLS_LOG!, "set_title\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } }) + "\\n");
+  }
+});
+`,
+            'utf8',
+        )
+
+        try {
+            const acp1 = new AcpBackend({
+                command: ['bun', 'run', mockSupported],
+                env: { TITLES_LOG: titlesLog },
+                resolveWorkspacePath: () => root,
+                defaultCwd: root,
+            })
+            activeBackends.push(acp1)
+            await acp1.createSession({
+                workspaceId: 'ws_1',
+                title: '通用标题(飞书)',
+                access: 'build',
+            })
+            const recorded = JSON.parse(
+                (await readFile(titlesLog, 'utf8')).trim(),
+            )
+            expect(recorded).toEqual({
+                sessionId: 'ses_1',
+                title: '通用标题(飞书)',
+            })
+
+            const acp2 = new AcpBackend({
+                command: ['bun', 'run', mockUnsupported],
+                env: { CALLS_LOG: callsLog },
+                resolveWorkspacePath: () => root,
+                defaultCwd: root,
+            })
+            activeBackends.push(acp2)
+            await acp2.createSession({
+                workspaceId: 'ws_1',
+                title: '会话1(飞书)',
+                access: 'build',
+            })
+            await acp2.createSession({
+                workspaceId: 'ws_1',
+                title: '会话2(飞书)',
+                access: 'build',
+            })
+            const calls = (await readFile(callsLog, 'utf8')).trim().split('\n')
+            expect(calls).toEqual(['set_title'])
+        } finally {
+            await rm(root, { recursive: true, force: true })
+        }
+    })
 })
